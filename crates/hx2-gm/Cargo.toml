@@ -1,0 +1,7 @@
+[package]
+name = "hx2-gm"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 调试/管理 API 的传输与协议层（零第三方依赖）"
+
+[dependencies]

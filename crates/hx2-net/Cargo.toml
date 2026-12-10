@@ -1,0 +1,8 @@
+[package]
+name = "hx2-net"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 连接层：帧切分 + 消息派发 + 连接状态机（零第三方依赖）"
+
+[dependencies]
+hx2-proto = { path = "../hx2-proto" }

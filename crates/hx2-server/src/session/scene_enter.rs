@@ -1,0 +1,587 @@
+//! 进图与离图：把角色放进世界、清场、下发主角私有上下文（含 329 字节 UI 设置）。
+//!
+//! 拆分自 scene.rs（2026-11-21），只搬不改逻辑。
+
+use super::*;
+
+/// 把角色放进世界：地图不存在就先按 mapinfor 的尺寸建一张。
+///
+/// 客户端断线时再 leave —— 这样九宫格索引里不会留下幽灵实体。
+pub(super) fn enter_world(
+    state: &Arc<AppState>,
+    world_state: &mut WorldState,
+    peer: &str,
+    actor_id: u32,
+    writer: &Sender<Vec<u8>>,
+    published: &mut std::collections::HashSet<i64>,
+) -> io::Result<Option<ThingId>> {
+    let record = {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| io::Error::other("数据库锁被毒化"))?;
+        actor::load(&database, actor_id as i32)
+            .map_err(|error| io::Error::other(format!("读角色失败: {error}")))?
+    };
+    let Some(record) = record else {
+        println!("[{peer}]   进世界失败：库里没有 actor_id={actor_id}");
+        return Ok(None);
+    };
+
+    let map_id = record.lCurMapID as i32;
+    let tile = POINTS::new(record.lCurMapLocX, record.lCurMapLocY);
+    let name_end = record
+        .szName
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(record.szName.len());
+    let name = record.szName[..name_end].to_vec();
+
+    // 地图第一次被打开时按刷怪表放怪。必须在玩家进世界之前，
+    // 这样怪已经在九宫格里，会作为 visible 随进图一起下发。
+    //
+    // 「建图 → 记 spawned_maps → 刷怪 → 进世界」必须在同一个临界区里做完：
+    // 拆成两次加锁会出现「A 已登记要刷、B 抢先建成并进图、怪还没放」的窗口，
+    // B 的 visible 里就是空的（2026-11-22 审查 P1-1）。
+    let needs_spawn = world_state.spawned_maps.insert(map_id);
+    if world_state.world.map(map_id).is_none() {
+        // mapsizetile 是等轴测矩阵的「列数 x 行数」，不是地形格域的上限：
+        // 客户端把地形格 (x,y) 画到 ((x+y-yOff)*32, (x-y+yOff)*16)，因此地形格可以
+        // 走到 cols+rows-1（北郡一：251+380-1=630）。以前直接拿 251x380 建图，
+        // 结果北郡一 Thing x>250 的怪和刷怪点全被九宫格判越界丢掉。
+        let (cols, rows) = state
+            .config
+            .map_infor
+            .get(map_id)
+            .map(|entry| entry.size_tiles)
+            .unwrap_or((256, 256));
+        let span = cols.saturating_add(rows).saturating_sub(1).max(256);
+        let _ = world_state.world.create_map(map_id, span, span);
+        // 地形阻挡位图：server/data/Map/<map_id>.bin，由 tools/gm/mapdec.py 从客户端
+        // Data/map/*.map 解出 CTile 标志后预生成（头 8 字节是 span,span，后面每格 1 字节）。
+        // 没有这个文件时地图照旧建，is_walkable 一律返回 true（旧行为）。
+        if let Some(map) = world_state.world.map_mut(map_id) {
+            match std::fs::read(format!("server/data/Map/{map_id}.bin")) {
+                Ok(bytes) if bytes.len() >= 8 => {
+                    let width = i32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    let height = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    let loaded = map.set_blocks(width, height, bytes[8..].to_vec());
+                    println!("[{peer}]   地形阻挡 map_id={map_id} {width}x{height} 载入={loaded}");
+                }
+                Ok(bytes) => println!("[{peer}]   地形阻挡 map_id={map_id} 文件太短 {}", bytes.len()),
+                Err(_) => println!("[{peer}]   地形阻挡 map_id={map_id} 无文件，按全图可走"),
+            }
+        }
+        println!("[{peer}]   建地图 map_id={map_id} 矩阵={cols}x{rows} 地形格域=0..{span}");
+    }
+
+    if needs_spawn {
+        let (monsters, npcs) = spawn_map_things(&mut world_state.world, &state.config, map_id);
+        println!("[{peer}]   刷图 map_id={map_id} 放了 {monsters} 只怪、{npcs} 个 NPC");
+    }
+
+    let thing_id = ThingId(actor_id as i64);
+    let thing = Thing::actor(thing_id, actor_id as i32, map_id, tile, &name);
+    let thing_dir = thing.snapshot.nDir;
+    let outcome = match world_state.world.enter(thing) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            println!("[{peer}]   进世界失败: {error:?}");
+            return Ok(None);
+        }
+    };
+    // 世界状态由世界循环线程独占持有，这里没有锁要放：
+    // 以前 send_move_mode 会自己再抢一次世界锁，std::sync::Mutex 不可重入，
+    // 进图就自锁、客户端卡在 0x1047 之后（2026-11-22 去锁后该隐患消失）。
+
+    // 注册必须在「广播自己出现」之前：否则同一瞬间进来的另一个人收不到我。
+    state.registry.register(thing_id.0, writer.clone());
+
+    // 0) 先把自己的 (5,1) 主角私有上下文发下去。
+    //    客户端拿到它才建出主角；在这之前收到任何 Thing 包都会崩在 ThingClient。
+    send_hero_context(writer, peer, actor_id, state, world_state, None, None, true)?;
+
+    // 1.5) 容器内容。必须排在这里：客户端读图（0x1047）之前还没建 CContainer 系统，
+    //      那时发 (5,7,4) 会被整包丢弃，表现就是打开装备栏/背包全是空格子。
+    //      伪服 send_container_sync_response 的注释也写明要「post-world-ready」。
+    send_container_contents(state, peer, actor_id as i32, CONTAINER_EQUIPMENT, writer)?;
+    send_container_contents(state, peer, actor_id as i32, CONTAINER_INVENTORY, writer)?;
+
+    // 1.55) 装备外观快照（CLEAN_SHOW 0x1067）。
+    //       顺序铁律：槽确认 → 属性重算 → CLEAN_SHOW，所以必须排在 (5,1) 与容器之后。
+    //       空装备也要发 16 个零行，否则客户端保留上一帧的外观槽。
+    send_clean_show(state, peer, actor_id as i32, thing_id.0, writer)?;
+
+
+    // 1.6) (5,1) 会把客户端的移动模式重置成「走」，紧接着补一条 0x102C 把它设回玩家上次选的模式。
+    //      伪服 hx2_movement_mode_hotfix.py 的注释就是这么说的：模式必须在主角刷新之后应用。
+    //      模式存在 actor_move_mode 表里，所以重启客户端 / 重启服务端都还在。
+    let saved_move_mode = {
+        let database = state.database.lock().ok();
+        database
+            .and_then(|database| {
+                database
+                    .connection()
+                    .query_row(
+                        "SELECT mode FROM actor_move_mode WHERE actor_id = ?1",
+                        [actor_id as i64],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+            })
+            // 三态：0 走 / 1 跑 / 2 坐，库里的值原样恢复；越界值回落到「走」。
+            .map(|mode| match mode {
+                1 => WALK_STYLE_RUN,
+                2 => WALK_STYLE_SIT,
+                _ => WALK_STYLE_WALK,
+            })
+            .unwrap_or(WALK_STYLE_WALK)
+    };
+    send_move_mode(
+        world_state,
+        state,
+        writer,
+        peer,
+        thing_id,
+        Some(actor_id as i32),
+        saved_move_mode,
+        tile.x,
+        tile.y,
+        thing_dir,
+    )?;
+
+    // 1) 周围已有的人发给我 —— 他们出现在我屏幕上
+    for packet in &outcome.visible {
+        if let Some(uid) = public_packet_uid(packet) {
+            published.insert(uid);
+        }
+        send_via(writer, packet)?;
+    }
+    // 2) 我出现发给周围的人
+    let mut announced = 0;
+    for broadcast in &outcome.announce {
+        let recipients: Vec<i64> = broadcast.recipients.iter().map(|id| id.0).collect();
+        announced += state.registry.send_many(&recipients, &broadcast.packet);
+    }
+
+    // packed 结构体的字段不能取引用（E0793），先复制出来再打印。
+    let (tile_x, tile_y) = (tile.x, tile.y);
+    println!(
+        "[{peer}]   进世界 map_id={map_id} 坐标=({tile_x},{tile_y}) 周围可见={} 个实体，通知了 {} 人",
+        outcome.visible.len(),
+        announced
+    );
+    Ok(Some(thing_id))
+}
+
+/// 离开世界。断线路径必须走到这里，否则九宫格里会留一个看不见的实体。
+pub(super) fn leave_world(
+    state: &Arc<AppState>,
+    world_state: &mut WorldState,
+    peer: &str,
+    my_thing: Option<ThingId>,
+) {
+    let Some(thing_id) = my_thing else {
+        return;
+    };
+    // 先摘通道：接下来这条连接不会再收任何广播。
+    state.registry.unregister(thing_id.0);
+
+    // 世界锁只罩「从九宫格摘掉 + 算收件人」，投递在锁外做。
+    let broadcasts = {
+        match world_state.world.leave(thing_id) {
+            Ok(broadcasts) => {
+                // 下线即失效的瞬时状态必须清掉：不清的话重登时 or_insert 会读到
+                // 上一次的血量和冷却，actors 也只增不减（2026-11-22 审查 P2-3）。
+                world_state.actors.remove(&thing_id.0);
+                broadcasts
+            }
+            Err(error) => {
+                println!("[{peer}]   离开世界失败: {error:?}");
+                return;
+            }
+        }
+    };
+
+    // 0x1002 销毁包：不发的话别人屏幕上会留一个不动的影子。
+    let mut delivered = 0;
+    for broadcast in &broadcasts {
+        let recipients: Vec<i64> = broadcast.recipients.iter().map(|id| id.0).collect();
+        delivered += state.registry.send_many(&recipients, &broadcast.packet);
+    }
+    println!(
+        "[{peer}]   离开世界，通知了 {delivered} 人，在线剩 {} 人",
+        state.registry.online_count()
+    );
+}
+
+/// 发 (5,1) 主角私有信息。客户端读完地图后靠这个包把主角建出来
+/// （trace.txt：载入地图耗时 156 → 开始创建主角!）。
+pub(crate) fn send_hero_context(
+    writer: &Sender<Vec<u8>>,
+    peer: &str,
+    actor_id: u32,
+    state: &Arc<AppState>,
+    world_state: &mut WorldState,
+    walk_style: Option<u8>,
+    // 世界里的实时坐标。切行走模式时必须是它，不能用库里的 —— 库里是上次存盘的旧位置，
+    // 用了会把站着别处的玩家一把拽回老地方。
+    position: Option<(u16, u16)>,
+    // 是否按面板满值重建运行时状态：进图为 true，切行走模式的重发为 false。
+    reset_runtime: bool,
+) -> io::Result<()> {
+    let record = {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| io::Error::other("数据库锁被毒化"))?;
+        actor::load(&database, actor_id as i32)
+            .map_err(|error| io::Error::other(format!("读角色失败: {error}")))?
+    };
+    let Some(record) = record else {
+        println!("[{peer}]   MAC 里的 actor_id={actor_id} 在库里没有，跳过主角下发");
+        return Ok(());
+    };
+
+    let name_end = record
+        .szName
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(record.szName.len());
+
+    // 面板走数值体系 V1（`docs/HX2/数值体系-V1.md`）：等级基础 + 五维。
+    // 职业存在 lCampID 里（建角色时写的就是 1~4），等级是 lExploitLevel（1~120）。
+    let job = (record.lCampID as u32).max(1);
+    let level = (record.lExploitLevel as u32).max(1);
+    let five = hx2_actor::five_attr_at(job, level);
+    let gear = gear_panel_bonus(state, actor_id as i32);
+    // 装备词条（效果槽 → 效果表 TypeID）：五维、加算、乘算、结算四段一起并进面板。
+    let affix = gear_affix_sum(state, actor_id as i32);
+    // 攻防药水挂的状态（效果槽 6/16/24/26/42）在面板上直接加点数，位置在乘算词条之前，
+    // 所以百分比词条会把它一起放大。这里必须带上，否则喝药后重发上下文会把加成抹掉。
+    let buff = hx2_actor::StatusBonuses::sum_of(
+        world_state
+            .statuses
+            .get(&i64::from(actor_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
+    let input = hx2_actor::PanelInput {
+        job,
+        level,
+        five,
+        gear,
+        buff,
+        ..hx2_actor::PanelInput::default()
+    };
+    let panel = if affix.is_empty() {
+        hx2_actor::build_panel(&input)
+    } else {
+        hx2_actor::build_panel_with_affix(&input, &affix)
+    };
+    let hp_max = panel.hp_max.round().max(1.0) as u32;
+    let mp_max = panel.mp_max.round().max(1.0) as u32;
+    // 面板 24 个属性槽（selector 11..34 → 数据区 0x79..0xD5）。
+    //
+    // 客户端常驻 HUD 只画其中 14 格（`WndMgr!sub_1002AE20` 的 25 个控件里，
+    // 除了五维 5 格、HP/MP 4 格、等级、1005，剩下就是这 14 格）：
+    //   槽 0~3   → 物攻 min/max、法攻 min/max
+    //   槽 12~13 → 物防 min/max
+    //   槽 16~23 → 四系防御（火 / 冰 / 电 / 暗），每系 min+max 成对
+    // 其余 10 槽客户端读了也不画，留着基线值。
+    //
+    // 槽 16~23 的语义是 2026-11-23 用 GM 探针灌 1016~1023 在客户端截图确认的：
+    // 面板显示成「火防 1016-1017 / 冰防 1018-1019 / 电防 1020-1021 / 暗防 1022-1023」。
+    let to_u32 = |value: f64| value.round().max(0.0) as u32;
+    let mut slots = [hx2_proto::thing::HERO_BASE_STAT; hx2_proto::thing::ATTRIBUTE_SLOT_COUNT];
+    slots[0] = to_u32(panel.attack.0);
+    slots[1] = to_u32(panel.attack.1);
+    slots[2] = to_u32(panel.magic_attack.0);
+    slots[3] = to_u32(panel.magic_attack.1);
+    slots[12] = to_u32(panel.physical_defense.0);
+    slots[13] = to_u32(panel.physical_defense.1);
+    slots[16] = to_u32(panel.fire_defense.0);
+    slots[17] = to_u32(panel.fire_defense.1);
+    slots[18] = to_u32(panel.ice_defense.0);
+    slots[19] = to_u32(panel.ice_defense.1);
+    slots[20] = to_u32(panel.lightning_defense.0);
+    slots[21] = to_u32(panel.lightning_defense.1);
+    slots[22] = to_u32(panel.dark_defense.0);
+    slots[23] = to_u32(panel.dark_defense.1);
+    // 五维落点见 `thing::FIVE_ATTR_OFFSETS`：力 0x65 / 体 0x69 / 智 0x71 / 精 0x75 / 敏 0x6D。
+    //
+    // **必须带上五维词条**：面板上的物攻 / 生命是按「基础五维 + 词条五维」算出来的
+    //（`build_panel_with_affix` 第 1 段），这里若只发基础五维，客户端就会出现
+    //「物攻按 456 力量算、力量格却写 288」的自相矛盾。
+    let affix_five = affix.five_bonus();
+    let five_slots = [
+        (five.strength + affix_five.strength).max(0) as u32,
+        (five.constitution + affix_five.constitution).max(0) as u32,
+        (five.wisdom + affix_five.wisdom).max(0) as u32,
+        (five.spirit + affix_five.spirit).max(0) as u32,
+        (five.dexterity + affix_five.dexterity).max(0) as u32,
+    ];
+    // 血量读存档，**不自动回满**（用户 2026-11-23：「创建角色满血，读取角色的时候就读取角色
+    // 最后一次的数据，下线 1 血上线还是 1 血」）。
+    //
+    // 新建角色走 `select.rs`，建库时写的本来就是面板满值，所以新角天然满血。
+    // 这里只在两种异常下纠正：存档是 0（早期写库没写血）、存档超过当前上限（降级 / 脱装备）。
+    let saved_hp = u32::from(record.lCurHP);
+    let saved_mp = u32::from(record.lCurPW);
+    // 重发上下文（切行走模式、穿脱装备、GM 改血）时，当前血蓝与上限**以内存运行时为准**。
+    //
+    // 用存档会把这期间喝药 / 挨打 / GM 扣血的结果全部冲掉 —— 2026-11-26 实测：
+    // hurt 把血扣到 10051，玩家右键穿一件装备触发重发，面板立刻又按存档发成满血。
+    // 上限也走运行时，GM 想把上限临时拉大做观察时才有地方落。
+    let live = if reset_runtime {
+        None
+    } else {
+        world_state
+            .actors
+            .get(&i64::from(actor_id))
+            .map(|runtime| (runtime.hp, runtime.hp_max, runtime.mp, runtime.mp_max))
+    };
+    let (hp, hp_max, mp, mp_max) = match live {
+        Some((live_hp, live_hp_max, live_mp, live_mp_max)) => (
+            live_hp.max(0) as u32,
+            live_hp_max.max(1) as u32,
+            live_mp.max(0) as u32,
+            live_mp_max.max(0) as u32,
+        ),
+        None => (
+            if saved_hp == 0 { hp_max } else { saved_hp.min(hp_max) },
+            hp_max,
+            if saved_mp == 0 {
+                mp_max
+            } else {
+                saved_mp.min(mp_max)
+            },
+            mp_max,
+        ),
+    };
+    // 瞬时状态（当前血蓝、技能冷却）在内存里维护。
+    //
+    // `reset_runtime` 只有进图时为真。切行走模式会重发同一个私有上下文，
+    // 那时**绝不能**重建：否则按一下走/跑/坐就冷却清空、血蓝回满
+    // （2026-11-22 审查 P0-1，改前每次调用都无条件 insert）。
+    {
+        if reset_runtime {
+            world_state.actors.insert(
+                i64::from(actor_id),
+                crate::actor_runtime::ActorRuntime::new(hp as i32, mp as i32),
+            );
+        } else {
+            world_state
+                .actors
+                .entry(i64::from(actor_id))
+                .or_insert_with(|| crate::actor_runtime::ActorRuntime::new(hp as i32, mp as i32));
+        }
+    }
+    // 只在纠正过存档值（0 血兜底 / 超上限钳制）时写回，避免每次进图都白写一次库。
+    if reset_runtime && (saved_hp != hp || saved_mp != mp) {
+        if let Ok(database) = state.database.lock() {
+            let mut updated = record.clone();
+            // 这两列在 SActorUpdate_Set 里是 u16（0..65535），钳一下再转。
+            updated.lCurHP = hp.min(u32::from(u16::MAX)) as u16;
+            updated.lCurPW = mp.min(u32::from(u16::MAX)) as u16;
+            if let Err(error) = actor::save(&database, &updated) {
+                println!("[{peer}]   满血写库失败: {error:?}");
+            }
+        }
+    }
+
+    // ── GM 调试覆盖 ───────────────────────────────────────────────────────
+    // 面板数值本来是 `hx2_actor` 按「职业 + 等级」算的纯函数结果，改不了单个人。
+    // 调试要验「某个 selector 落在面板哪一格」时，GM 命令把值写进 `AppState` 的
+    // 覆盖表（内存、不写库、不参与战斗判定），这里在算完真实值之后逐项盖上。
+    //
+    // 2026-11-23 起不再按名字里的 "GM" 自动铺一整组探针值：GM001 这种正常试玩号
+    // 也被顶成 42 级 / 1201 血，登录页 120 级进游戏变 42 级就是这么来的。
+    // 要探针就显式用 gm.py 的 attr / level 打点，覆盖表里没有条目就按真实值下发。
+    let mut level = level;
+    let mut slots = slots;
+    let mut five_slots = five_slots;
+    let mut hp = hp;
+    let mut hp_max = hp_max;
+    let mut mp = mp;
+    let mut mp_max = mp_max;
+    let mut held_gold = record.lHoldMoney.max(0) as u32;
+    let mut depot_money = 0u32;
+    let mut experience = record.lExploitAll.max(0) as u32;
+
+    let stored = state
+        .debug_overrides
+        .lock()
+        .ok()
+        .and_then(|table| table.get(actor_id as i32));
+    let mut applied = DebugOverride::default();
+    let mut has_override = false;
+    if let Some(stored) = stored {
+        applied.overlay(&stored);
+        has_override = true;
+    }
+    // 移速覆盖要先取出来：下面 `let over = applied` 会把整份结构体 move 走。
+    let speed_override = applied.speed_level;
+    if has_override {
+        println!("[{peer}]   ★ GM 调试覆盖生效：只改下发值，不写库");
+        let over = applied;
+        if let Some(value) = over.level {
+            level = value;
+        }
+        if let Some(value) = over.hp {
+            hp = value;
+        }
+        if let Some(value) = over.hp_max {
+            hp_max = value;
+        }
+        if let Some(value) = over.mp {
+            mp = value;
+        }
+        if let Some(value) = over.mp_max {
+            mp_max = value;
+        }
+        if let Some(value) = over.gold {
+            held_gold = value;
+        }
+        if let Some(value) = over.depot_money {
+            depot_money = value;
+        }
+        if let Some(value) = over.experience {
+            experience = value;
+        }
+        if let Some(five) = over.five {
+            five_slots = [
+                five[0].max(0) as u32,
+                five[1].max(0) as u32,
+                five[2].max(0) as u32,
+                five[3].max(0) as u32,
+                five[4].max(0) as u32,
+            ];
+        }
+        for (slot, value) in over.slots {
+            if let Some(entry) = slots.get_mut(usize::from(slot)) {
+                *entry = value;
+            }
+        }
+    }
+
+    // 移速等级：行走模式决定真实值（走 3 / 跑 6 / 进图 5），GM 覆盖表可以单独盖。
+    //
+    // 2026-12-02：客户端 CHero::SetPropNum（ThingClient!0x10013270）case 40 写
+    // this+69 = 数据区 +0x35，并 clamp 0..8；CHero::OnSetPrivateContext
+    // 收完 329 字节也 clamp 同一格。所以这一格就是玩家移动动画的开关，
+    // 调它等于调玩家「走一格的节奏」。
+    // 移速等级优先取实体上的真实值（`Thing.speed_level`）：坐骑、药水、技能
+    // 改的都是它，重发上下文时必须带出去，否则面板/动画会回退到行走模式默认值。
+    let mut movement_speed_level = world_state
+        .world
+        .all_things()
+        .find(|thing| thing.id == hx2_world::ThingId(i64::from(actor_id)))
+        .map(|thing| thing.speed_level as u32)
+        .unwrap_or_else(|| {
+            walk_style
+                .map(|style| walk_style_speed_level(style) as u32)
+                .unwrap_or(3)
+        });
+    if let Some(level) = speed_override {
+        movement_speed_level = level.min(8);
+    }
+
+    let context = HeroPrivateContext {
+        name: record.szName[..name_end].to_vec(),
+        x: position
+            .map(|tile| tile.0)
+            .unwrap_or_else(|| record.lCurMapLocX.max(0) as u16),
+        y: position
+            .map(|tile| tile.1)
+            .unwrap_or_else(|| record.lCurMapLocY.max(0) as u16),
+        sex: record.lSex as u32,
+        level,
+        profession: record.lCampID as u32,
+        hp,
+        hp_max,
+        mp,
+        mp_max,
+        // 数据区 +0x31 → `this+0x41`，正是 `CHero::SetPropNum` case 39 写的那一格；
+        // +0x35 → `this+0x45` 是属性 40（移速等级，客户端 clamp 0..8）。
+        movement_mode: walk_style.unwrap_or(WALK_STYLE_WALK) as u32,
+        movement_speed_level,
+        user_id: record.lUserID as u32,
+        actor_id: record.lActorID as u32,
+        face: record.lFaceID as u32,
+        hair_style: record.lHairStyle as u32,
+        held_gold,
+        depot_money,
+        experience,
+        slots,
+        five: five_slots,
+        // selector 1060 / 1061 = 装备栏 / 背包容器的 dwID。客户端
+        // CHeroPart_Equip::Create 用 GetCrtPropNum(1060) 建 CContainer，点开窗口时
+        // CContainer::Open() 把这个值原样发回来当句柄，服务端必须按同一个值回应
+        // (5,7,4)。发成 100/400 客户端就会请求 container_id=100/400。
+        equip_container_id: hx2_proto::thing::EQUIPMENT_CONTAINER_ID,
+        bag_container_id: hx2_proto::thing::INVENTORY_CONTAINER_ID,
+        // 数据区 +0xF5 起 80 字节：客户端 `sub_10050F90` 收到私有上下文后会
+        // `sub_1007BBC0(v6 + 245, 80)` 解析它来恢复显示开关。我们不填它就永远是默认值，
+        // 这是「设置重登就丢」的根因。
+        ui_settings: load_ui_settings(state, actor_id),
+    };
+
+    // UID 用 (actor_id, 0)：客户端只拿它当实体标识，服务端说多少就是多少。
+    //
+    // main 的选择：
+    // - 首次建主角走 (5,1) 私有上下文；
+    // - 改行走模式走 (5,2) 公共上下文 —— 二者 body **完全相同**（329 字节），
+    //   走的也是同一个处理器 `ThingClient!sub_10012F60`
+    //   （`if (a2 != 0 && n329 == 329)`），差别只在 m_wKeyMain。
+    let (main, tag) = match walk_style {
+        Some(_) => (
+            hx2_proto::thing::THING_MAIN_PUBLIC_CONTEXT,
+            "(5,2) 主角现场（刷行走模式）",
+        ),
+        None => (
+            hx2_proto::thing::THING_MAIN_PRIVATE_CONTEXT,
+            "(5,1) 主角私有信息",
+        ),
+    };
+    // 实体上的走跑三态必须和下发的一致：`actor_step_ms()` 按它选走表还是跑表。
+    // 以前只下发不落实体 —— 进场景时 `(5,2)` 发的是 `Some(1)`（跑），客户端立刻切到
+    // 跑动作组按 209ms/格播，而服务端实体还是构造时的 0（走）按 572ms/格插值，
+    // 登录那一刻两边就分裂了，跟后面所有移速实验都对不上。
+    if let Some(style) = walk_style {
+        if let Err(error) = world_state
+            .world
+            .set_walk_style(hx2_world::ThingId(i64::from(actor_id)), style)
+        {
+            println!("[{peer}]   进场景时同步走跑模式失败: {error:?}");
+        }
+    }
+
+    let body = context.encode_with_main(actor_id, 0, main);
+    send_via(writer, &body)?;
+    // 每次重发都打一行面板快照：穿脱装备算不准时，这行就是服务端发出去的铁证
+    // （对照客户端截图能直接判「服务端算错」还是「客户端没接住」）。
+    println!(
+        "[{peer}]   面板下发 生命={hp}/{hp_max} 法术={mp}/{mp_max} 五维={:?} 物攻={}-{} 法攻={}-{} 物防={}-{} 四系={}/{}/{}/{}",
+        five_slots,
+        slots[0],
+        slots[1],
+        slots[2],
+        slots[3],
+        slots[12],
+        slots[13],
+        slots[16],
+        slots[18],
+        slots[20],
+        slots[22]
+    );
+    println!(
+        "[{peer}] 场景服 → {tag} actor_id={actor_id} 坐标=({},{}) 等级={} 移动模式={} 包长={}",
+        context.x,
+        context.y,
+        context.level,
+        context.movement_mode,
+        body.len()
+    );
+    Ok(())
+}

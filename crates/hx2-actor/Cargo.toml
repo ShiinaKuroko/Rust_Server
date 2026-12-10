@@ -1,0 +1,9 @@
+[package]
+name = "hx2-actor"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 人物数据层：运行时角色、经验与升级、派生属性、客户端同步包"
+
+[dependencies]
+hx2-proto = { path = "../hx2-proto" }
+hx2-config = { path = "../hx2-config" }

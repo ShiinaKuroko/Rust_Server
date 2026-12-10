@@ -1,0 +1,9 @@
+[package]
+name = "hx2-world"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 世界层最小实现：九宫格索引、进图、视野广播、移动"
+
+[dependencies]
+hx2-proto = { path = "../hx2-proto" }
+hx2-config = { path = "../hx2-config" }

@@ -1,0 +1,8 @@
+[package]
+name = "hx2-config"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 配置表层：官方脚本表的解密、对象树/表解析与业务视图"
+
+[dependencies]
+hx2-proto = { path = "../hx2-proto" }

@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hx2-proto",
+    "crates/hx2-net",
+    "crates/hx2-db",
+    "crates/hx2-world",
+    "crates/hx2-config",
+    "crates/hx2-actor",
+    "crates/hx2-gm",
+    "crates/hx2-server",
+]

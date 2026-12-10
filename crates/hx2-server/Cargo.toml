@@ -1,0 +1,22 @@
+[package]
+name = "hx2-server"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 服务端进程：登录/选角服 + 场景服（零第三方依赖）"
+
+[[bin]]
+name = "hx2-server"
+path = "src/main.rs"
+
+[dependencies]
+hx2-proto = { path = "../hx2-proto" }
+hx2-net = { path = "../hx2-net" }
+hx2-db = { path = "../hx2-db" }
+hx2-world = { path = "../hx2-world" }
+hx2-config = { path = "../hx2-config" }
+hx2-actor = { path = "../hx2-actor" }
+hx2-gm = { path = "../hx2-gm" }
+
+# 客户端要求 GBK，Rust 标准库没有编码器。这是唯一把 UTF-8 转成 GBK 的
+# 途径（纯 Rust、无 C 依赖）；只在「发给客户端」这一个边界上用到。
+encoding_rs = "0.8"

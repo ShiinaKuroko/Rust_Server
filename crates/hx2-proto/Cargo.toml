@@ -1,0 +1,7 @@
+[package]
+name = "hx2-proto"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 协议与数据库契约结构体（VC6 pack(1) 逐字节复刻）"
+
+[dependencies]

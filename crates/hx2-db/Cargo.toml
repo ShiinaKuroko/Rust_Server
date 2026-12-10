@@ -1,0 +1,9 @@
+[package]
+name = "hx2-db"
+version = "0.1.0"
+edition = "2021"
+description = "HX2 持久化层：SQLite 表结构 + 登录/选角/物品 DAO"
+
+[dependencies]
+hx2-proto = { path = "../hx2-proto" }
+rusqlite = { version = "0.43", features = ["bundled"] }
