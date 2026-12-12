@@ -3,3 +3,7 @@
 
 *.bak-*
 crates/*/README.md
+
+# NPC workshop runtime artifacts
+tools/npc_workshop/__pycache__/
+tools/npc_workshop/cache/
