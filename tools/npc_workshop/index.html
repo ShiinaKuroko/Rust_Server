@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>NPC 工坊</title>
+<style>
+  :root { --line:#d8d4c8; --bg:#f5f2ea; --sel:#e8e2d0; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 "Microsoft YaHei",sans-serif; background:var(--bg); color:#332; }
+  header { padding:10px 16px; background:#6b5d3f; color:#fff; }
+  header b { font-size:16px; } header span { opacity:.8; margin-left:12px; font-size:12px; }
+  main { display:grid; grid-template-columns: 320px 1fr; gap:12px; padding:12px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:6px; padding:10px 12px; }
+  .card h3 { margin:0 0 8px; font-size:14px; border-bottom:2px solid #c9b97a; padding-bottom:4px; }
+  label { display:block; margin:6px 0 2px; font-size:12px; color:#775; }
+  input, select, textarea { width:100%; padding:4px 6px; border:1px solid var(--line); border-radius:4px; font:13px/1.4 inherit; }
+  textarea { min-height:120px; resize:vertical; }
+  button { padding:6px 14px; border:1px solid #8a7a4a; background:#efe6c8; border-radius:4px; cursor:pointer; }
+  button:hover { background:#e6d8a8; }
+  button.primary { background:#7a6a3a; color:#fff; border-color:#5a4a2a; }
+  .row { display:flex; gap:6px; } .row > * { flex:1; }
+  .hint { font-size:11px; color:#998; margin-top:2px; }
+  /* 对话预览：模拟游戏内交互窗口 */
+  #preview { background:#2a2018; color:#ffe; padding:12px 14px; border-radius:6px;
+             font-size:14px; line-height:1.7; min-height:160px; white-space:pre-wrap; }
+  #preview a { color:#ff0; cursor:pointer; text-decoration:underline; }
+  #preview .npcname { color:#7fdfff; font-weight:bold; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  td, th { border-bottom:1px solid var(--line); padding:3px 4px; text-align:left; }
+  #result { font-size:12px; white-space:pre-wrap; background:#2a2a1a; color:#cfc; padding:8px; border-radius:4px; margin-top:8px; min-height:20px; }
+  .menu-row { display:flex; gap:4px; margin-bottom:4px; }
+  .menu-row input { flex:1; } .menu-row input.href { flex:0 0 120px; }
+  .menu-row button { flex:0 0 24px; padding:2px; }
+</style>
+</head>
+<body>
+<header><b>NPC 工坊</b><span>工具后台 tools/gm/npc_workshop/server.py · 端口 8940</span></header>
+<main>
+  <section>
+    <div class="card">
+      <h3>基础</h3>
+      <label>名字（≤15 个汉字）</label>
+      <input id="f_name" placeholder="坐骑商人">
+      <label>模板（模型+数值来源；新模板自动往客户端表补行）</label>
+      <input id="f_tpl_search" placeholder="🔍 搜名字 / ID" oninput="filterTpl()">
+      <select id="f_template" size="6" onchange="tplPicked()"></select>
+      <div class="hint" id="tpl_info">选中后这里显示 Resid / 等级 / HP</div>
+      <label>地图 ID</label>
+      <input id="f_map" value="8">
+      <div class="row">
+        <div><label>显示 X</label><input id="f_dx" value="65" oninput="conv()"></div>
+        <div><label>显示 Y</label><input id="f_dy" value="82" oninput="conv()"></div>
+      </div>
+      <label>朝向（0..8）</label>
+      <input id="f_dir" value="4">
+      <div class="hint">服务端坐标：<span id="server_xy">(147, 357)</span> · yOff 默认 374（北郡）</div>
+      <label>yOff</label>
+      <input id="f_yoff" value="374" oninput="conv()">
+      <label>商品（物品ID，逗号分隔；留空=纯对话 NPC）</label>
+      <textarea id="f_goods" style="min-height:44px" placeholder="14026,14031,14036,..."></textarea>
+      <button class="primary" style="width:100%;margin-top:8px" onclick="createNpc()">⚡ 一键生成 NPC</button>
+      <div id="result"></div>
+    </div>
+  </section>
+  <section>
+    <div class="card">
+      <h3>对话（(5,9) HTML 交互）</h3>
+      <div style="margin-bottom:6px"><b>菜单项</b>（点击后客户端发出的 href 命令）</div>
+      <div id="menu_rows"></div>
+      <button onclick="addMenu()" style="padding:2px 8px;margin:2px 0 8px">＋ 加一行</button>
+      <label>正文 HTML（只认 &lt;text size color&gt; / &lt;br&gt; / &lt;a href color&gt;；GBK）</label>
+      <textarea id="f_html">&lt;text size="14" color="255,255,255"&gt;欢迎光临，要看看商品吗？&lt;/text&gt;&lt;br&gt;&lt;a href="openshop" color="255,255,0"&gt;[看看商品]&lt;/a&gt;&lt;br&gt;&lt;a href="close" closewindow="1" color="200,200,200"&gt;[离开]&lt;/a&gt;</textarea>
+      <div style="margin:8px 0 4px"><b>游戏内预览</b>（近似客户端渲染规则）</div>
+      <div id="preview"></div>
+      <button onclick="saveDialog()" style="margin-top:8px">💾 保存对话（server/data/npc_dialog.json）</button>
+    </div>
+  </section>
+</main>
+<script>
+let TEMPLATES = [];
+async function api(path, body) {
+  const r = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : undefined);
+  const j = await r.json();
+  if (j.error) throw new Error(j.error);
+  return j;
+}
+async function init() {
+  const t = await api('/api/templates');
+  TEMPLATES = t.rows;
+  const sel = document.getElementById('f_template');
+  for (const r of TEMPLATES.filter(r => r.name)) {
+    const o = document.createElement('option');
+    o.value = r.id; o.textContent = r.name + '  (' + r.id + ')';
+    sel.appendChild(o);
+  }
+  const s = await api('/api/spawns');
+  console.log('现役 NPC', s.rows.length, '个');
+  conv(); addMenu('看看商品', 'openshop'); addMenu('离开', 'close');
+  document.getElementById('f_html').addEventListener('input', renderPreview);
+  document.getElementById('f_name').addEventListener('input', renderPreview);
+  renderPreview();
+}
+function filterTpl() {
+  const q = document.getElementById('f_tpl_search').value.trim();
+  const sel = document.getElementById('f_template');
+  sel.innerHTML = '';
+  for (const r of TEMPLATES.filter(r => r.name && (!q || r.name.includes(q) || r.id.includes(q)))) {
+    const o = document.createElement('option');
+    o.value = r.id; o.textContent = r.name + '  (' + r.id + ')';
+    sel.appendChild(o);
+  }
+  tplPicked();
+}
+function tplPicked() {
+  const id = document.getElementById('f_template').value;
+  const r = TEMPLATES.find(x => x.id === id);
+  document.getElementById('tpl_info').textContent = r ? ('Resid=' + r.resid + ' 等级=' + r.level + ' HP=' + r.hp + (r.name ? ' · ' + r.name : '')) : '—';
+}
+function conv() {
+  const dx = +document.getElementById('f_dx').value || 0;
+  const dy = +document.getElementById('f_dy').value || 0;
+  const yoff = +document.getElementById('f_yoff').value || 374;
+  document.getElementById('server_xy').textContent = '(' + (dx + dy) + ', ' + (dy - dx + yoff) + ')';
+}
+function addMenu(text, href) {
+  const box = document.getElementById('menu_rows');
+  const div = document.createElement('div');
+  div.className = 'menu-row';
+  div.innerHTML = '<input class="txt" placeholder="显示文字" value="' + (text||'') + '">' +
+                  '<input class="href" placeholder="href 命令" value="' + (href||'') + '">' +
+                  '<button onclick="this.parentNode.remove()">×</button>';
+  div.querySelector('.txt').addEventListener('input', renderPreview);
+  box.appendChild(div);
+  renderPreview();
+}
+// 菜单行进正文：客户端 HTML 是一整段 —— 菜单以 <a> 形式接在正文后面
+function buildHtml() {
+  let body = document.getElementById('f_html').value;
+  const links = [...document.querySelectorAll('#menu_rows .menu-row')]
+    .map(r => ({t: r.querySelector('.txt').value.trim(), h: r.querySelector('.href').value.trim()}))
+    .filter(x => x.t && x.h);
+  let menu = links.map(x => '<br><a href="' + x.h + '" color="255,255,0">[' + x.t + ']</a>').join('');
+  return body + menu;
+}
+function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+function renderPreview() {
+  const name = document.getElementById('f_name').value || '（名字）';
+  const raw = buildHtml();
+  // 近似客户端渲染：<br> 换行；<text size color>；<a href>；其余标签剥掉
+  const safe = esc(raw)
+    .replace(/&lt;brs*/?&gt;/g, '\n')
+    .replace(/&lt;text([^&]*)&gt;/g, '<span class="t" data="$1">')
+    .replace(/&lt;/text&gt;/g, '</span>')
+    .replace(/&lt;a ([^&]*?)href="([^"]*)"([^&]*)&gt;/g, '<a data-href="$2">')
+    .replace(/&lt;/a&gt;/g, '</a>')
+    .replace(/&lt;[^&]*?&gt;/g, '');  // 其余标签不渲染
+  document.getElementById('preview').innerHTML =
+    '<div class="npcname">' + esc(name) + '</div>\n' + (safe || '（空）');
+}
+async function saveDialog() {
+  const name = document.getElementById('f_name').value.trim();
+  if (!name) { document.getElementById('result').textContent = '⚠️ 先填名字'; return; }
+  const links = [...document.querySelectorAll('#menu_rows .menu-row')]
+    .map(r => ({text: r.querySelector('.txt').value.trim(), href: r.querySelector('.href').value.trim()}))
+    .filter(x => x.text && x.href);
+  const j = await api('/api/dialog', {name, dialog: {html: document.getElementById('f_html').value, menu: links}});
+  document.getElementById('result').textContent = '✔ 对话已保存 → ' + j.path;
+}
+async function createNpc() {
+  const out = document.getElementById('result');
+  try {
+    const name = document.getElementById('f_name').value.trim();
+    if (!name) throw new Error('先填名字');
+    const links = [...document.querySelectorAll('#menu_rows .menu-row')]
+      .map(r => ({text: r.querySelector('.txt').value.trim(), href: r.querySelector('.href').value.trim()}))
+      .filter(x => x.text && x.href);
+    const goods = document.getElementById('f_goods').value.split(',').map(s=>s.trim()).filter(s=>/^\d+$/.test(s));
+    const j = await api('/api/create', {
+      name,
+      template_id: document.getElementById('f_template').value || null,
+      map_id: +document.getElementById('f_map').value || 8,
+      display_x: +document.getElementById('f_dx').value,
+      display_y: +document.getElementById('f_dy').value,
+      yoff: +document.getElementById('f_yoff').value || 374,
+      direction: +document.getElementById('f_dir').value || 4,
+      goods,
+      dialog: {html: document.getElementById('f_html').value, menu: links},
+    });
+    out.textContent = '✔ 生成完成\n' + JSON.stringify(j, null, 2);
+  } catch (e) { out.textContent = '✘ ' + e.message; }
+}
+init();
+</script>
+</body>
+</html>
