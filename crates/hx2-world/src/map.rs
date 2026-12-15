@@ -1,7 +1,7 @@
 //! 一张地图：九宫格索引 → 实体 ID 列表，外加网格挂载/摘除。
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use hx2_proto::types::POINTS;
 
@@ -51,7 +51,7 @@ impl Map {
     /// A* 寻路，八方向（正交 4 + 斜向 4）。
     ///
     /// 返回从 from 的下一格到 to 的格子序列（不含 from，含 to）。
-    /// 没加载地形、终点不可走、或搜索超过 4096 个节点时返回 None，
+    /// 没加载地形、终点不可走、或搜索超过 16384 个节点时返回 None，
     /// 调用方应当按「这次不动」处理，而不是硬走直线。
     ///
     /// 斜向必须两个正交邻居都可走才放行，否则会贴着墙角「穿」过去——
@@ -101,7 +101,7 @@ impl Map {
         let mut reached = false;
         while let Some(node) = open.pop() {
             expanded += 1;
-            if expanded > 4096 {
+            if expanded > 16384 {
                 return None;
             }
             if (node.position.x, node.position.y) == goal {
@@ -146,6 +146,148 @@ impl Map {
         while cursor != start {
             path.push(POINTS::new(cursor.0, cursor.1));
             cursor = *came.get(&cursor)?;
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// 游荡区内的寻路：只在 `cells` 与地形可走的交集里搜索（八方向，斜向不贴墙角），
+    /// 站在格子上的其他实体视为临时障碍（起点除外）。返回 from 的下一格到 to 的格子序列。
+    pub fn find_path_in_area(&self, from: POINTS, to: POINTS, cells: &[(i16, i16)]) -> Option<Vec<POINTS>> {
+        let start = (from.x, from.y);
+        let goal = (to.x, to.y);
+        if start == goal {
+            return Some(Vec::new());
+        }
+        let allowed = self.allowed_in_area(cells);
+        if !allowed.contains(&start) || !allowed.contains(&goal) {
+            return None;
+        }
+        let search = self.area_bfs(start, &allowed)?;
+        if !search.dist.contains_key(&goal) {
+            return None;
+        }
+        self.area_path_from(&search, start, goal)
+    }
+
+    /// 在游荡区内取离 from 最远（BFS 步数最多，并列取直线距离最远）的可达空闲格，
+    /// 返回目标和 from 的下一格到目标的路径。起点不在区域里时先走回最近的空闲区域格。
+    pub fn farthest_in_area(&self, from: POINTS, cells: &[(i16, i16)]) -> Option<(POINTS, Vec<POINTS>)> {
+        let start = (from.x, from.y);
+        let allowed = self.allowed_in_area(cells);
+        if allowed.is_empty() {
+            return None;
+        }
+        if !allowed.contains(&start) {
+            let occupied = self.occupied_cells(start);
+            let nearest = allowed
+                .iter()
+                .copied()
+                .filter(|cell| !occupied.contains(cell))
+                .min_by_key(|&(x, y)| {
+                    (i32::from(x) - i32::from(from.x)).abs() + (i32::from(y) - i32::from(from.y)).abs()
+                })?;
+            let target = POINTS::new(nearest.0, nearest.1);
+            let path = self.find_path_avoiding(from, target, &[])?;
+            if path.is_empty() {
+                return None;
+            }
+            return Some((target, path));
+        }
+        let search = self.area_bfs(start, &allowed)?;
+        let mut best: Option<((i16, i16), usize, i32)> = None;
+        for &cell in &search.order {
+            if cell == start {
+                continue;
+            }
+            let steps = *search.dist.get(&cell)?;
+            let dx = i32::from(cell.0) - i32::from(start.0);
+            let dy = i32::from(cell.1) - i32::from(start.1);
+            let straight_distance_squared = dx * dx + dy * dy;
+            let better = match best {
+                None => true,
+                Some((_, best_steps, best_distance)) => {
+                    steps > best_steps || (steps == best_steps && straight_distance_squared > best_distance)
+                }
+            };
+            if better {
+                best = Some((cell, steps, straight_distance_squared));
+            }
+        }
+        let (goal, _, _) = best?;
+        let target = POINTS::new(goal.0, goal.1);
+        let path = self.area_path_from(&search, start, goal)?;
+        if path.is_empty() {
+            return None;
+        }
+        Some((target, path))
+    }
+
+    /// 游荡区内可走的格子：既在涂色范围里，也在当前地图的地形可走位上。
+    fn allowed_in_area(&self, cells: &[(i16, i16)]) -> HashSet<(i16, i16)> {
+        cells
+            .iter()
+            .copied()
+            .filter(|&(x, y)| self.is_walkable(POINTS::new(x, y)))
+            .collect()
+    }
+
+    /// 当前站着实体的格子（起点除外：起点上的实体就是正在游荡的那只）。
+    fn occupied_cells(&self, start: (i16, i16)) -> HashSet<(i16, i16)> {
+        self.things
+            .values()
+            .map(|thing| (thing.tile.x, thing.tile.y))
+            .filter(|&cell| cell != start)
+            .collect()
+    }
+
+    /// 在游荡区内做一次 BFS（八方向，斜向不贴墙角），返回 came/dist/访问顺序。
+    fn area_bfs(&self, start: (i16, i16), allowed: &HashSet<(i16, i16)>) -> Option<AreaSearch> {
+        if !allowed.contains(&start) {
+            return None;
+        }
+        let occupied = self.occupied_cells(start);
+        let passable = |cell: (i16, i16)| -> bool {
+            allowed.contains(&cell) && !occupied.contains(&cell)
+        };
+        let mut search = AreaSearch {
+            came: HashMap::new(),
+            dist: HashMap::new(),
+            order: Vec::new(),
+        };
+        let mut queue = VecDeque::new();
+        search.dist.insert(start, 0);
+        queue.push_back(start);
+        search.order.push(start);
+        while let Some(here) = queue.pop_front() {
+            let next_distance = search.dist.get(&here).copied().unwrap_or(0) + 1;
+            for (step_x, step_y, _cost) in NEIGHBORS {
+                let next = (here.0 + step_x, here.1 + step_y);
+                if search.dist.contains_key(&next) || !passable(next) {
+                    continue;
+                }
+                if step_x != 0
+                    && step_y != 0
+                    && (!passable((here.0 + step_x, here.1)) || !passable((here.0, here.1 + step_y)))
+                {
+                    continue;
+                }
+                search.dist.insert(next, next_distance);
+                search.came.insert(next, here);
+                search.order.push(next);
+                queue.push_back(next);
+            }
+        }
+        Some(search)
+    }
+
+    /// 从 BFS 结果回溯 start 到 goal 的路径（不含 start，含 goal）。
+    fn area_path_from(&self, search: &AreaSearch, start: (i16, i16), goal: (i16, i16)) -> Option<Vec<POINTS>> {
+        let mut path = Vec::new();
+        let mut cursor = goal;
+        while cursor != start {
+            path.push(POINTS::new(cursor.0, cursor.1));
+            cursor = *search.came.get(&cursor)?;
         }
         path.reverse();
         Some(path)
@@ -266,6 +408,13 @@ impl Map {
 struct OpenNode {
     estimate: i32,
     position: POINTS,
+}
+
+/// 游荡区 BFS 的结果：每个已访问格的来源、步数和访问顺序。
+struct AreaSearch {
+    came: HashMap<(i16, i16), (i16, i16)>,
+    dist: HashMap<(i16, i16), usize>,
+    order: Vec<(i16, i16)>,
 }
 
 impl Ord for OpenNode {
@@ -478,5 +627,94 @@ mod tests {
         assert!(!map.is_walkable(POINTS::new(0, -1)));
         assert!(!map.is_walkable(POINTS::new(2, 0)));
         assert!(!map.is_walkable(POINTS::new(0, 2)));
+    }
+
+    #[test]
+    fn farthest_in_area_goes_to_the_far_end_of_a_strip() {
+        let map = area_map(16, 16);
+        let cells: Vec<(i16, i16)> = (0..10).map(|x| (x, 0)).collect();
+        let (target, path) = map.farthest_in_area(POINTS::new(0, 0), &cells).unwrap();
+        assert_eq!(target, POINTS::new(9, 0));
+        assert_eq!(path.len(), 9);
+        assert_eq!(*path.last().unwrap(), target);
+        let (back_target, back_path) = map.farthest_in_area(POINTS::new(9, 0), &cells).unwrap();
+        assert_eq!(back_target, POINTS::new(0, 0));
+        assert_eq!(back_path.len(), 9);
+    }
+
+    #[test]
+    fn farthest_in_area_walks_around_a_concave_shape() {
+        let map = area_map(16, 16);
+        let mut cells = Vec::new();
+        for y in 0..7 {
+            cells.push((0, y));
+            cells.push((6, y));
+        }
+        for x in 0..7 {
+            cells.push((x, 6));
+        }
+        let (target, path) = map.farthest_in_area(POINTS::new(0, 0), &cells).unwrap();
+        assert_eq!(target, POINTS::new(6, 0));
+        assert_eq!(path.len(), 18);
+        let inside: HashSet<(i16, i16)> = cells.iter().copied().collect();
+        for cell in &path {
+            assert!(inside.contains(&(cell.x, cell.y)), "路径跑出区域: {cell:?}");
+        }
+        assert_eq!(*path.last().unwrap(), target);
+    }
+
+    #[test]
+    fn farthest_in_area_stays_in_the_start_component() {
+        let map = area_map(16, 16);
+        let mut cells: Vec<(i16, i16)> = (0..6).map(|x| (x, 0)).collect();
+        cells.extend((10..16).map(|x| (x, 0)));
+        let (target, path) = map.farthest_in_area(POINTS::new(0, 0), &cells).unwrap();
+        assert_eq!(target, POINTS::new(5, 0));
+        assert!(!path.contains(&POINTS::new(10, 0)));
+    }
+
+    #[test]
+    fn farthest_in_area_respects_terrain_blocks() {
+        let mut map = area_map(16, 16);
+        let mut blocks = vec![0u8; 16 * 16];
+        blocks[5] = 1;
+        assert!(map.set_blocks(16, 16, blocks));
+        let cells: Vec<(i16, i16)> = (0..10).map(|x| (x, 0)).collect();
+        let (target, path) = map.farthest_in_area(POINTS::new(0, 0), &cells).unwrap();
+        assert_eq!(target, POINTS::new(4, 0));
+        assert!(!path.contains(&POINTS::new(5, 0)));
+    }
+
+    #[test]
+    fn farthest_in_area_skips_cells_occupied_by_things() {
+        let mut map = area_map(16, 16);
+        let cells: Vec<(i16, i16)> = (0..10).map(|x| (x, 0)).collect();
+        let thing = Thing::monster(ThingId(9), 1, 8, POINTS::new(5, 0), b"blocker", 10, 0, 0, 0);
+        map.things.insert(ThingId(9), thing);
+        map.attach(ThingId(9), POINTS::new(5, 0));
+        let (target, path) = map.farthest_in_area(POINTS::new(0, 0), &cells).unwrap();
+        assert_eq!(target, POINTS::new(4, 0));
+        assert!(!path.contains(&POINTS::new(5, 0)));
+    }
+
+    #[test]
+    fn find_path_in_area_does_not_cut_a_corner_outside_the_area() {
+        let map = area_map(8, 8);
+        let cells = [(0, 0), (0, 1), (1, 1)];
+        let path = map.find_path_in_area(POINTS::new(0, 0), POINTS::new(1, 1), &cells).unwrap();
+        assert_eq!(path, vec![POINTS::new(0, 1), POINTS::new(1, 1)]);
+    }
+
+    #[test]
+    fn find_path_in_area_rejects_target_outside_the_area() {
+        let map = area_map(8, 8);
+        let cells = [(0, 0), (1, 0)];
+        assert!(map.find_path_in_area(POINTS::new(0, 0), POINTS::new(2, 0), &cells).is_none());
+    }
+
+    fn area_map(width: i32, height: i32) -> Map {
+        let mut map = Map::new(8, width, height);
+        assert!(map.set_blocks(width, height, vec![0u8; (width * height) as usize]));
+        map
     }
 }

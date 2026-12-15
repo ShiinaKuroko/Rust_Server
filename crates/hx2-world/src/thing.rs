@@ -290,6 +290,8 @@ pub struct MonsterState {
     pub patrol_corner: Option<POINTS>,
     /// 对角线巡逻当前走向：true = 去对角点，false = 回出生点。
     pub patrol_forward: bool,
+    /// 多点巡逻的目标序列（按顺序循环）。空 = 不用多点巡逻。
+    pub patrol_points: Vec<POINTS>,
     /// 面板等级（1 基）。0 = 用模板 `monster.cse` 的 `level + 1`。
     ///
     /// 客户端不显示怪物等级数字（2009 版 `CMonster::Create` 把等级只用于爵位后缀），
@@ -303,6 +305,12 @@ pub struct MonsterState {
     /// 每走一格弹掉队首；走空或目标角变了就重算。缓存是为了避免每格都跑一次 A*
     /// —— 241 个 NPC × 每 900ms 一次，不缓存会把 CPU 吃满。
     pub path: Vec<POINTS>,
+    /// 游荡范围模式下当前要走到的格子（编辑器涂出来的区域里的一个边缘格）。
+    /// None = 还没选目标，或者已经到达、正在停留。
+    pub wander_target: Option<POINTS>,
+    /// 这一段是从哪个格子出发的。到达后要用来算「来向」——
+    /// 下一个目标选在「来向的反方向 ±75°」的扇形里，不能原地折返。
+    pub wander_from: Option<POINTS>,
     /// 移动速度（100~1000），与玩家 `enPROP_Move_Speed` 同一量纲。
     ///
     /// 客户端拿它算「一格走多久」：`nSpeed = 100000 / nMoveSpeed` 毫秒
@@ -415,6 +423,7 @@ impl Thing {
                 patrol_step: 0,
                 patrol_corner: None,
                 patrol_forward: true,
+                patrol_points: Vec::new(),
                 level: 0,
                 stay_until_ms: 0,
                 path: Vec::new(),
@@ -425,6 +434,8 @@ impl Thing {
                 step_ms: 0,
                 next_move_ms: 0,
                 wander_dir: 0,
+                wander_target: None,
+                wander_from: None,
             }),
             ground_box: None,
             speed_level: 3,
@@ -569,6 +580,15 @@ impl Thing {
     pub fn set_patrol_radius(&mut self, radius: i16) {
         if let Some(monster) = self.monster.as_mut() {
             monster.patrol_radius = radius.max(0);
+        }
+    }
+
+    /// 设置多点巡逻路线；空 vec 表示不用多点巡逻。
+    pub fn set_patrol_points(&mut self, points: Vec<POINTS>) {
+        if let Some(monster) = self.monster.as_mut() {
+            monster.patrol_points = points;
+            monster.patrol_step = 0;
+            monster.path.clear();
         }
     }
 

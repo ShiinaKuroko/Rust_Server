@@ -487,4 +487,151 @@ mod tests {
         assert!(within_talk_range(150, 285, 150, 285));
         assert_eq!(distance_squared(0, 0, 3, 4), 25);
     }
+
+    #[test]
+    fn decodes_client_buy_and_sell_packets() {
+        let npc_uid = 0x0000_0000_0203_0001u64;
+        let mut buy = vec![5, 0, 5, 0, 0x45, 0x10];
+        buy.extend_from_slice(&npc_uid.to_le_bytes());
+        buy.extend_from_slice(&1u32.to_le_bytes());
+        buy.extend_from_slice(&1912u32.to_le_bytes());
+        buy.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(buy.len(), 26);
+        let (uid, request) = decode_npc_trade_request(&buy).unwrap();
+        assert_eq!(uid, npc_uid);
+        assert_eq!(request, NpcTradeRequest::Buy { goods_id: 1912, count: 2 });
+
+        let mut sell = vec![5, 0, 5, 0, 0x45, 0x10];
+        sell.extend_from_slice(&npc_uid.to_le_bytes());
+        sell.extend_from_slice(&2u32.to_le_bytes());
+        sell.extend_from_slice(&0x0008_0004_586F_DE09u64.to_le_bytes());
+        sell.extend_from_slice(&995u32.to_le_bytes());
+        assert_eq!(sell.len(), 30);
+        let (uid, request) = decode_npc_trade_request(&sell).unwrap();
+        assert_eq!(uid, npc_uid);
+        assert_eq!(request, NpcTradeRequest::Sell { uid: 0x0008_0004_586F_DE09, count: 995 });
+    }
+
+    #[test]
+    fn trade_result_packet_is_38_bytes() {
+        let packet = encode_npc_trade_result(15, 0x0203_0001, 0, NPC_TRADE_SUBCMD_BUY, 2, 3, 20);
+        assert_eq!(packet.len(), 38);
+        assert_eq!(&packet[0..2], &5u16.to_le_bytes());
+        assert_eq!(&packet[4..12], &15u64.to_le_bytes());
+        assert_eq!(&packet[12..14], &0x1045u16.to_le_bytes());
+        assert_eq!(&packet[14..18], &0x0203_0001u32.to_le_bytes());
+        assert_eq!(&packet[18..22], &0u32.to_le_bytes());
+        assert_eq!(&packet[22..26], &1u32.to_le_bytes());
+        assert_eq!(&packet[26..30], &2u32.to_le_bytes(), "goods_id");
+        assert_eq!(&packet[30..34], &3u32.to_le_bytes(), "count");
+        assert_eq!(&packet[34..38], &20u32.to_le_bytes(), "amount");
+    }
+}
+
+/// 客户端 0x1045 子命令：购买（子体 [u32 goods_id][u32 count]）。
+pub const NPC_TRADE_SUBCMD_BUY: u32 = 1;
+/// 客户端 0x1045 子命令：出售（子体 [u64 item_uid][u32 count]）。
+pub const NPC_TRADE_SUBCMD_SELL: u32 = 2;
+/// 客户端 0x1045 子命令：修理（子体 [u64 item_uid]，0 表示全部修理）。
+pub const NPC_TRADE_SUBCMD_REPAIR: u32 = 3;
+
+/// 客户端上行的 0x1045 商店请求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NpcTradeRequest {
+    Open,
+    Buy { goods_id: u32, count: u32 },
+    Sell { uid: u64, count: u32 },
+    Repair { uid: u64 },
+}
+
+/// 解析客户端上行的 0x1045 整包。
+///
+/// 上行与下行线格式不同：动作号紧跟 6 字节分发头
+/// `[u16 root=5][u16 main=5][u16 action=0x1045][u64 npc_uid][u32 subcmd][子体]`，
+/// 没有下行那种 14 字节动作头的自报 uid 字段（见 2026-12-01 真机买/卖包）。
+pub fn decode_npc_trade_request(packet: &[u8]) -> Option<(u64, NpcTradeRequest)> {
+    if packet.len() < 18 {
+        return None;
+    }
+    let root = u16::from_le_bytes([packet[0], packet[1]]);
+    let main = u16::from_le_bytes([packet[2], packet[3]]);
+    let action = u16::from_le_bytes([packet[4], packet[5]]);
+    if root != 5 || main != NPC_TRADE_MAIN || action != ACTION_NPC_TRADE {
+        return None;
+    }
+    let npc_uid = u64::from_le_bytes([
+        packet[6], packet[7], packet[8], packet[9], packet[10], packet[11], packet[12], packet[13],
+    ]);
+    let subcmd = u32::from_le_bytes([packet[14], packet[15], packet[16], packet[17]]);
+    let request = match subcmd {
+        NPC_TRADE_SUBCMD_OPEN => NpcTradeRequest::Open,
+        NPC_TRADE_SUBCMD_BUY => {
+            if packet.len() < 26 {
+                return None;
+            }
+            NpcTradeRequest::Buy {
+                goods_id: u32::from_le_bytes([packet[18], packet[19], packet[20], packet[21]]),
+                count: u32::from_le_bytes([packet[22], packet[23], packet[24], packet[25]]),
+            }
+        }
+        NPC_TRADE_SUBCMD_SELL => {
+            if packet.len() < 30 {
+                return None;
+            }
+            NpcTradeRequest::Sell {
+                uid: u64::from_le_bytes([
+                    packet[18], packet[19], packet[20], packet[21], packet[22], packet[23],
+                    packet[24], packet[25],
+                ]),
+                count: u32::from_le_bytes([packet[26], packet[27], packet[28], packet[29]]),
+            }
+        }
+        NPC_TRADE_SUBCMD_REPAIR => {
+            if packet.len() < 26 {
+                return None;
+            }
+            NpcTradeRequest::Repair {
+                uid: u64::from_le_bytes([
+                    packet[18], packet[19], packet[20], packet[21], packet[22], packet[23],
+                    packet[24], packet[25],
+                ]),
+            }
+        }
+        _ => return None,
+    };
+    Some((npc_uid, request))
+}
+
+/// 组 0x1045 买卖结果包（14 字节动作头 + 24 字节体）。
+///
+/// 客户端 `sub_1001B310`（买）/`sub_1001B4A0`（卖）在 OnAction 剥掉
+/// `[u64 npc_uid][u32 subcmd]` 后，把剩余三字当作
+/// `[u32 goods_id][u32 count][u32 amount]`：goods_id 查物品名，count 是数量，amount 是金额。
+/// `npc_uid_low/high` 必须与开窗时一致。
+pub fn encode_npc_trade_result(
+    actor_id: i32,
+    npc_uid_low: u32,
+    npc_uid_high: u32,
+    subcmd: u32,
+    goods_id: u32,
+    count: u32,
+    amount: u32,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(24);
+    body.extend_from_slice(&npc_uid_low.to_le_bytes());
+    body.extend_from_slice(&npc_uid_high.to_le_bytes());
+    body.extend_from_slice(&subcmd.to_le_bytes());
+    body.extend_from_slice(&goods_id.to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
+    body.extend_from_slice(&amount.to_le_bytes());
+    let mut out = vec![0u8; 32 + body.len()];
+    let len = crate::wire::encode_thing_action(
+        i64::from(actor_id),
+        ACTION_NPC_TRADE,
+        &body,
+        &mut out,
+    )
+    .expect("32 + 24 字节缓冲足够容纳 14 字节动作头");
+    out.truncate(len);
+    out
 }

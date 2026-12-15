@@ -8,12 +8,9 @@
 //!
 //! 调试 API 默认绑 `127.0.0.1:7777`，只有本机能连；协议见 `hx2-gm` crate。
 
-mod actor_runtime;
-mod affix_gen;
-mod conn;
-mod endure_flow;
-mod gm_handler;
-mod registry;
+#![deny(unreachable_patterns)]
+
+mod html;
 mod session;
 
 use std::io;
@@ -87,18 +84,23 @@ fn main() -> io::Result<()> {
     // 「重发主角上下文」这类只能由世界循环执行的请求（世界状态是它独占的）。
     let (command_sender, command_receiver) =
         std::sync::mpsc::channel::<session::ClientCommand>();
+    // 面板模板：启动时把 server/data/html/ 全编译一遍，语法错直接退出，
+    // 不带病上线；运行期改文件存盘就热重载（见 html 模块头注释）。
+    let html = html::Engine::load_default()?;
+    println!("[html] 模板已加载：{:?}", html.names());
     let state = Arc::new(AppState::new(
         database,
         config,
         SCENE_HOST.to_string(),
         scene_port,
         command_sender.clone(),
+        html,
     ));
 
     // 调试 API：改库 + 立刻推给在线客户端。监听线程自己跑，句柄留着只为看清返回的地址。
     let _debug_listener = hx2_gm::spawn_listener(
         &debug_address,
-        Arc::new(gm_handler::DebugHandler::new(Arc::clone(&state))),
+        Arc::new(session::contract::gm::DebugHandler::new(Arc::clone(&state))),
     )?;
 
     let login_listener = TcpListener::bind((LOGIN_HOST, login_port))?;
@@ -126,7 +128,7 @@ fn main() -> io::Result<()> {
                     connection_id += 1;
                     let commands = scene_commands.clone();
                     thread::spawn(move || {
-                        if let Err(error) = session::handle_scene(stream, connection_id, &commands) {
+                        if let Err(error) = session::domain::world::scene::handle_scene(stream, connection_id, &commands) {
                             println!("[场景服] 连接结束: {error}");
                         }
                     });
@@ -136,7 +138,7 @@ fn main() -> io::Result<()> {
         }
     });
 
-    accept_loop(login_listener, "登录服", session::handle_login, state)
+    accept_loop(login_listener, "登录服", session::contract::login::handle_login, state)
 }
 
 fn accept_loop<H>(

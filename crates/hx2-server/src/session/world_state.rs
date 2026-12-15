@@ -11,19 +11,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hx2_actor::status::ActiveStatus;
 use hx2_world::World;
 
-use crate::actor_runtime::ActorRuntime;
-use crate::endure_flow::WearCounter;
+use crate::session::domain::actor::runtime::ActorRuntime;
+use crate::session::domain::item::ItemState;
+use crate::session::domain::mount::MountState;
+use crate::session::domain::status::StatusState;
+use crate::session::domain::world::runtime::WorldRuntime;
 
 /// 世界本身 + 全部「跟着世界一起改」的运行时状态。
 ///
 /// 这些字段放在一起是因为改动要「同时可见」：进图同时改 `world` 和 `actors`，
-/// 存盘节拍同时改 `last_save_ms` 和 `wear_counters`。由世界循环独占持有，
+/// 存盘节拍同时改 last_save_ms 和 items.wear_counters
 /// 不加锁、不拆开。
 ///
-/// key 域约定：`move_modes` / `wear_counters` / `actors` 的 key 都是
+/// key 域约定：runtime.move_modes / items.wear_counters / actors 的 key 都是
 /// 角色实体 id（`ThingId.0`），即 `actor_id as i64`，三者必须一致。
 pub struct WorldState {
     /// 谁在哪张图、看得见谁。单进程单世界。
@@ -37,34 +39,18 @@ pub struct WorldState {
     /// 上限：只增不减（没有「地图卸载 / 怪物清空」的概念）。将来要做地图回收，
     /// 必须同时从这里移除，否则那张图再进来时不会补刷。
     pub spawned_maps: HashSet<i32>,
-    /// 每个在线角色的移动模式：0 走 / 1 跑 / 2 坐。
-    ///
-    /// 客户端按切换键只发一个**空体** `0x102C`，由服务端轮换状态再回包它才换动作；
-    /// 依据前人脚本 `hx2_movement_mode_hotfix.py` 的上行 `body_length=6`。
-    pub move_modes: HashMap<i64, u8>,
-    /// 每个在线角色攒下的耐久事件（攻击/受伤/死亡次数），存盘节拍里统一结算。
-    /// 每击落库会让 SQLite 成为瓶颈，攒批完全等价（见 `crate::endure_flow`）。
-    pub wear_counters: HashMap<i64, WearCounter>,
     /// 每个在线角色的瞬时状态：当前血量/法力、技能冷却。
     ///
     /// 不落库：这三是「下线即失效」的量，进图按面板满血满蓝重建。
     pub actors: HashMap<i64, ActorRuntime>,
-    /// 每个在线角色生效中的状态（喝药 / 卷轴挂上的），按到期时刻结算。
-    ///
-    /// 和 `actors` 同一生命周期，不落库。key 与 `actors` 一致（角色实体 id）。
-    pub statuses: HashMap<i64, Vec<ActiveStatus>>,
-    /// 开了「移动 gap 面板」的角色，value 是上次推送的 tick 毫秒数。
-    ///
-    /// 面板走系统消息通道 4（`SMT_HELP`，屏幕上方固定公告位），每
-    /// [`GAP_PANEL_INTERVAL_MS`] 推一条，内容是「跑了多久 / 应该走过几格 /
-    /// 服务端插值位置 / 目的地」。用户拿它跟画面上人物实际位置对比，
-    /// 就能量出客户端动画和服务端插值的差。
-    pub gap_panels: HashMap<i64, u64>,
-    /// 每个在线角色当前的骑乘状态（坐骑外观组 + 坐骑 ID）。
-    ///
-    /// key 与 `move_modes` 一致（角色实体 id）。不落库：骑乘是「下线即失效」的
-    /// 表现态，进图时客户端自己站着，服务端不需要恢复。
-    pub riding: HashMap<i64, super::ride::RidingState>,
+    /// 状态域自持的运行时状态（喝药 / 卷轴挂上的 BUFF）。
+    pub status: StatusState,
+    /// 坐骑域自持的运行时状态（谁正骑着、骑的哪只）。
+    pub mount: MountState,
+    /// 物品域自持的运行时状态（地面掉落箱、开箱节流、耐久计数）。
+    pub items: ItemState,
+    /// 世界域自持的运行时开关（移动模式、gap 面板）。
+    pub runtime: WorldRuntime,
 }
 
 impl Default for WorldState {
@@ -80,12 +66,11 @@ impl WorldState {
             last_save_ms: 0,
             last_monster_tick_ms: 0,
             spawned_maps: HashSet::new(),
-            move_modes: HashMap::new(),
-            wear_counters: HashMap::new(),
             actors: HashMap::new(),
-            statuses: HashMap::new(),
-            gap_panels: HashMap::new(),
-            riding: HashMap::new(),
+            status: StatusState::new(),
+            mount: MountState::new(),
+            items: ItemState::new(),
+            runtime: WorldRuntime::new(),
         }
     }
 }

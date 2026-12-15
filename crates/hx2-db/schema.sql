@@ -120,11 +120,32 @@ CREATE TABLE IF NOT EXISTS actor_mounts (
     occupation   INTEGER NOT NULL DEFAULT 1,   -- 1 逐日 / 2 水云 / 3 灵犀 / 4 遁血
     ride_level   INTEGER NOT NULL DEFAULT 1,   -- 骑灵等级 1..5
     lifespan     INTEGER NOT NULL DEFAULT 50,  -- 寿命
-    hunger       INTEGER NOT NULL DEFAULT 100, -- 饥饿度 0..100，100 = 饱
+    hunger       INTEGER NOT NULL DEFAULT 0,   -- 饥饿度 0..100，**0 = 饱腹，100 = 饿昏**
     exp          INTEGER NOT NULL DEFAULT 0,
     intimacy     INTEGER NOT NULL DEFAULT 0,
+    -- 亲密度已结算到的档位：跨过 1000/2000/4000/8000/16000/32000 各记一档（0..=6）。
+    -- 单独存一列是为了「跨档才鉴定一次」，不靠 intimacy 反推 —— 丹顶红降档会
+    -- 把 intimacy 改小，反推会把已经鉴定过的档位又算一遍。
+    intimacy_tier INTEGER NOT NULL DEFAULT 0,
     skills       BLOB    NOT NULL DEFAULT (x''), -- 已领悟技能，GBK 字节串
     unsealed_at  INTEGER NOT NULL DEFAULT 0,
-    orb_template INTEGER NOT NULL DEFAULT 0
+    orb_template INTEGER NOT NULL DEFAULT 0,
+    -- 亲密度「零头」：本次骑乘之外已经攒下、还不够一个 5 分钟结算格的毫秒数。
+    -- 饥饿度按单次骑乘结算、下马作废；亲密度要跨上下马累计，所以余数必须落库。
+    riding_ms    INTEGER NOT NULL DEFAULT 0
 );
 
+-- 灵兽识途记录的传送点。
+--
+-- 普通坐骑 1 个槽（slot 0），学会「强化识途」后 2 个槽（slot 0/1）。
+-- 地图名按 GBK 存：面板要原样显示「天圣原」，Rust 侧没有内置 GBK 编码器，
+-- 存字节串和 skills 同一套做法。
+CREATE TABLE IF NOT EXISTS actor_mount_waypoints (
+    actor_id   INTEGER NOT NULL REFERENCES actors(actor_id) ON DELETE CASCADE,
+    slot       INTEGER NOT NULL,
+    map_id     INTEGER NOT NULL,
+    map_name   BLOB    NOT NULL DEFAULT (x''),
+    x          INTEGER NOT NULL,
+    y          INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, slot)
+);

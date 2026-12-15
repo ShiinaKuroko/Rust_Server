@@ -221,6 +221,17 @@ impl ActorData {
         next - current
     }
 
+    /// 身上现金再收入 `amount` 文后是否仍不超过等级上限。
+    pub fn can_receive_held_money(&self, amount: i64, levels: &LevelTable) -> bool {
+        let (hold_limit, _) = levels.money_limits(self.level());
+        let limit = hold_limit.min(i32::MAX as i64).max(0);
+        amount >= 0
+            && self
+                .held_money()
+                .checked_add(amount)
+                .is_some_and(|next| next <= limit)
+    }
+
     /// 改仓库现金，受仓库上限约束。
     pub fn add_ware_money(&mut self, amount: i64, levels: &LevelTable) -> i64 {
         let (_, ware_limit) = levels.money_limits(self.level());
@@ -319,6 +330,19 @@ mod tests {
         let gained = actor.add_held_money(5000, &table);
         assert_eq!(gained, 1000, "0 级上限 1000");
         assert_eq!(actor.held_money(), 1000);
+    }
+
+    #[test]
+    fn held_money_receipt_respects_the_level_cap() {
+        let table = levels();
+        let mut actor = sample_actor();
+        assert!(actor.can_receive_held_money(1000, &table), "刚好到上限可以收");
+        actor.add_held_money(900, &table);
+        assert!(actor.can_receive_held_money(100, &table));
+        assert!(!actor.can_receive_held_money(101, &table), "超出上限不能收");
+        actor.add_held_money(100, &table);
+        assert!(!actor.can_receive_held_money(1, &table), "已到上限不能再收");
+        assert!(!actor.can_receive_held_money(-1, &table), "负数不是收入");
     }
 
     #[test]

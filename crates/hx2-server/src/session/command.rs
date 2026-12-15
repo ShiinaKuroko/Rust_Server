@@ -75,8 +75,7 @@ pub enum ClientCommand {
     /// 右键使用背包物品（0x1042）。body 20 字节：
     /// `[u32 uid_low][u32 uid_high][u32 16][u32 0][u32 打包坐标(x<<16|y)]`。
     ///
-    /// 第一阶段只做「点得动」——消耗一个再把该格刷下去，让用户立刻看到数字变化。
-    /// 物品效果（回血/回蓝/BUFF/回复量）留给后面统一的效果框架，
+    /// 物品效果（回血/回蓝/BUFF/回复量）统一走效果框架，
     /// 绝不能在这里给每件物品写一条分支。
     UseItem {
         connection_id: u64,
@@ -122,14 +121,6 @@ pub enum ClientCommand {
     /// 所以这条命令做两件事：① 发动作包让客户端重算动画；② 改服务端实体
     /// 的 `speed_level`，否则客户端 4 秒走完、服务端还按旧节奏走 15 秒。
     BrushProp { actor_id: i32, prop_id: u32, value: u32 },
-
-    /// GM 要求重发主角私有上下文（改移速等级后刷一次，不销毁模型）。
-    ///
-    /// 客户端 `CHero::OnSetPrivateContext`（ThingClient!0x10012F60）只把 329 字节
-    /// memcpy 进对象、再把 +0x35 的移速等级 clamp 到 0..8，**不重算动画帧**
-    ///（反汇编 0x10012FA7..0x1001300F 全程只有一次 memcpy 调用）。
-    /// 所以这条命令只能让数值生效，动画节奏要另想办法（见 gap 面板的实测）。
-    RebuildHero { actor_id: i32 },
 
     /// GM 要求把角色瞬间搬到指定格（联调测速 NPC / 复活点 / 跨图前先定位）。
     ///
@@ -226,6 +217,12 @@ pub enum ClientCommand {
     /// 通道还没定案，interact::send_sys_notice 会同时试 (1,13) 和 (2,13) 两条。
     GmNotice { actor_id: i32, text: String },
 
+    /// GM 把一段**原始字节**直接推给该角色的场景服连接。
+    ///
+    /// 未知包格式排查时，改一次源码 + 重启太慢；有这条就能逐字节试：
+    /// raw <角色> <hex>，hex 里的空格会被忽略。
+    GmRaw { actor_id: i32, bytes: Vec<u8> },
+
     /// GM 要求把该角色身上所有状态的剩余时间压到 N 秒。
     ///
     /// 只给调试用：BUFF 的规则里有「剩余 5 分钟提醒一次」，正常要等 25 分钟才看得到，
@@ -268,5 +265,6 @@ pub enum ClientCommand {
         /// 子体里的 B（`a2[1]`）。None = 0。
         arg_b: Option<u32>,
     },
+    /// 客户端 0x1045 上行：商店买/卖/修理请求（整包原样交给世界循环解析）。
+    ShopTrade { connection_id: u64, packet: Vec<u8> },
 }
-

@@ -137,6 +137,17 @@ impl World {
         self.maps.get(&map_id)
     }
 
+    /// 某个实体当前在哪张地图。
+    ///
+    /// 地图内没有「反查 map_id」的索引，所以这里按图线性找一遍 —— 最多十几张图，
+    /// 只在坐骑随机传送这种低频操作里用，不值得为它加反向索引。
+    pub fn map_of(&self, id: ThingId) -> Option<i32> {
+        self.maps
+            .values()
+            .find(|map| map.things.contains_key(&id))
+            .map(|map| map.map_id)
+    }
+
     /// 所有地图上的所有实体。存盘、统计这类「全服扫一遍」用。
     ///
     /// 只读借用：调用方要改实体得自己按 id 走 map_mut。
@@ -339,11 +350,6 @@ impl World {
                 moving: false,
             });
         };
-        // `POINTS` 是 `#[repr(C, packed)]`，字段必须先搬到局部变量再算。
-        let from_x = progress.from.x;
-        let from_y = progress.from.y;
-        let to_x = progress.to.x;
-        let to_y = progress.to.y;
         let total_tiles = progress.total_tiles;
         let moving = now < progress.until;
         let per_tile_ms = progress.per_tile_ms.max(1);

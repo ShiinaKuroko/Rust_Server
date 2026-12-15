@@ -21,18 +21,38 @@ pub struct MountRecord {
     pub ride_level: u32,
     /// 寿命：用一次少一次？当前只记录初始值，扣减规则未定。
     pub lifespan: u32,
-    /// 饥饿度 0..100，100 = 饱。
+    /// 饥饿度 0..=100：**0 = 饱腹，100 = 饿昏**（用户 2026-12-12 定稿）。
+    ///
+    /// 方向容易搞反：数值越大越饿。召唤 +5、骑乘中每满 5 分钟 +1、
+    /// 喂大豆 -1、晖明丹清零；到 90 无法再召唤。
+    ///
+    /// 骑乘中的 +1 **只按本次骑乘时长算**，下马后这次的计时作废（用户 2026-12-13 定），
+    /// 但饥饿度数值本身是持久属性，不会因为下马变回 0。
     pub hunger: u32,
     /// 坐骑经验。
     pub exp: u32,
     /// 亲密度。
     pub intimacy: u32,
+    /// 亲密度**已结算到的档位**（0..=6）。
+    ///
+    /// 6 个门槛 1000 / 2000 / 4000 / 8000 / 16000 / 32000 各对应一个技能，
+    /// 跨过一个门槛鉴定一次；tier 就是「跨过了几个」。
+    ///
+    /// 必须独立存，不能拿 intimacy 反推：丹顶红会把 intimacy 降回上一档的上界，
+    /// 反推会让已经鉴定过的档位被重新鉴定一遍（实际变成了刷技能）。
+    pub intimacy_tier: u32,
     /// 已领悟的坐骑技能，GBK 字节串，空 = 还没有。
     pub skills: Vec<u8>,
     /// 解封时间（毫秒）。
     pub unsealed_at: i64,
     /// 解封用的灵珠模板 ID，便于反查是哪一档。
     pub orb_template: i64,
+    /// 亲密度结算的「零头」毫秒数（0 <= riding_ms < 5 分钟）。
+    ///
+    /// 亲密度要**跨上下马累计**（用户 2026-12-13 定），所以每次下马都得把
+    /// 没凑满一个 5 分钟的余数存在这里，下次上马接着攒。
+    /// 饥饿度不需要这个：它只算单次骑乘，下马即作废。
+    pub riding_ms: u32,
 }
 
 impl Default for MountRecord {
@@ -41,13 +61,15 @@ impl Default for MountRecord {
             occupation: 1,
             ride_level: 1,
             lifespan: 50,
-            // 刚解封是饱的：饿着肚子不会跟你走。
-            hunger: 100,
+            // 刚解封是饱的（0 = 饱腹）。
+            hunger: 0,
             exp: 0,
             intimacy: 0,
+            intimacy_tier: 0,
             skills: Vec::new(),
             unsealed_at: 0,
             orb_template: 0,
+            riding_ms: 0,
         }
     }
 }
@@ -58,7 +80,7 @@ pub fn load(database: &Database, actor_id: i32) -> DbResult<Option<MountRecord>>
         .connection()
         .query_row(
             "SELECT occupation, ride_level, lifespan, hunger, exp, intimacy, skills,
-                    unsealed_at, orb_template
+                    unsealed_at, orb_template, riding_ms, intimacy_tier
              FROM actor_mounts WHERE actor_id = ?1",
             params![actor_id],
             |row| {
@@ -72,6 +94,8 @@ pub fn load(database: &Database, actor_id: i32) -> DbResult<Option<MountRecord>>
                     skills: row.get::<_, Vec<u8>>(6)?,
                     unsealed_at: row.get(7)?,
                     orb_template: row.get(8)?,
+                    riding_ms: row.get::<_, i64>(9)? as u32,
+                    intimacy_tier: row.get::<_, i64>(10)? as u32,
                 })
             },
         )
@@ -82,13 +106,15 @@ pub fn load(database: &Database, actor_id: i32) -> DbResult<Option<MountRecord>>
 pub fn save(database: &Database, actor_id: i32, record: &MountRecord) -> DbResult<()> {
     database.connection().execute(
         "INSERT INTO actor_mounts (actor_id, occupation, ride_level, lifespan, hunger, exp,
-                                   intimacy, skills, unsealed_at, orb_template)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                                   intimacy, skills, unsealed_at, orb_template, riding_ms,
+                                   intimacy_tier)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(actor_id) DO UPDATE SET
             occupation = excluded.occupation, ride_level = excluded.ride_level,
             lifespan = excluded.lifespan, hunger = excluded.hunger,
             exp = excluded.exp, intimacy = excluded.intimacy, skills = excluded.skills,
-            unsealed_at = excluded.unsealed_at, orb_template = excluded.orb_template",
+            unsealed_at = excluded.unsealed_at, orb_template = excluded.orb_template,
+            riding_ms = excluded.riding_ms, intimacy_tier = excluded.intimacy_tier",
         params![
             actor_id,
             i64::from(record.occupation),
@@ -100,6 +126,8 @@ pub fn save(database: &Database, actor_id: i32, record: &MountRecord) -> DbResul
             record.skills,
             record.unsealed_at,
             record.orb_template,
+            i64::from(record.riding_ms),
+            i64::from(record.intimacy_tier),
         ],
     )?;
     Ok(())
@@ -111,6 +139,29 @@ pub fn remove(database: &Database, actor_id: i32) -> DbResult<usize> {
         .connection()
         .execute("DELETE FROM actor_mounts WHERE actor_id = ?1", params![actor_id])?;
     Ok(changed)
+}
+
+/// 读取角色级骑术经验（跟人物走，更换/封印/坐骑死亡均不清空）。
+pub fn load_ride_skill_exp(database: &Database, actor_id: i32) -> DbResult<u32> {
+    let value = database
+        .connection()
+        .query_row(
+            "SELECT ride_skill_exp FROM actors WHERE actor_id = ?1",
+            params![actor_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(value.max(0) as u32)
+}
+
+/// 写入角色级骑术经验。
+pub fn save_ride_skill_exp(database: &Database, actor_id: i32, exp: u32) -> DbResult<()> {
+    database.connection().execute(
+        "UPDATE actors SET ride_skill_exp = ?2 WHERE actor_id = ?1",
+        params![actor_id, i64::from(exp)],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

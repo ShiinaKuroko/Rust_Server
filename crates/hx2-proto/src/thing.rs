@@ -21,6 +21,46 @@ pub const THING_MAIN_ACTION: u16 = 5;  // (5,5)：THING 动作包（走、攻击
 /// 所以这条包的 body 里**没有 8 字节 uid 前缀**，和 (5,5) 动作包不是一种排布。
 pub const THING_MAIN_INTERACT: u16 = 9;
 
+/// (5,5) 动作包里「杂项消息」的事件号：客户端 CMiscMsgCenter 监听的就是它。
+///
+/// 2026-12-11 定案（推翻源码算出来的 0x176）：反汇编
+/// WndMgr!sub_1005BAC0（CMiscMsgCenter::Start）里写死
+/// mov $0x105b,%edx + push $0x3（SRC_TYPE_ID_ACTOR），
+/// 而原厂源码 MAINACTION_CIRCULTYPE_CSC=1 与 MAINACTION_MSGID_LUA_LABLE=118
+/// 算出来是 0x176。二进制版的 CIRCULTYPE 枚举与源码不同，**以二进制的 0x105B 为准**。
+///
+/// 实测：[u16 5][u16 5][uid_low][uid_high][u16 0x105B][u32 nMSGID]... 发出去，
+/// 客户端 CDropScrollWnd 的图标链表立即增长；把 main 换成 4（源码值）则完全没反应。
+pub const THING_ACTION_EVENT: u16 = 0x105B;
+
+/// 杂项消息（DMiscFormat.h 的 MISCMSGBASE 枚举）里我们用到的那几个。
+///
+/// ⚠ 数值来自**二进制**，不是源码：源码 MSGID_ADDPOINT=0, REMOVEPOINT=1, PLAYSOUND=2,
+/// SELECTACTOR=3, ADDSCROLL=4, REMOVESCROLL=5；二进制里没有 SELECTACTOR 这一项，
+/// 所以整体左移一位 —— 反汇编 sub_1005B2D0 调 OnEvent(199, 1, ...)（ADDSCROLL），
+/// sub_1005B310 调 OnEvent(199, 2, ...)（REMOVESCROLL）。
+pub const MISC_MSG_ADD_SCROLL: u32 = 3;     // CDropScrollWnd::OnEvent 事件 1
+pub const MISC_MSG_REMOVE_SCROLL: u32 = 4;  // 事件 2，按 scrollID 删
+pub const MISC_MSG_CLEAR_SCROLL: u32 = 5;   // 事件 3，全清
+
+/// 读条进度条：payload 是 `tagLUASHOWPROCESSBAR`
+/// （`[i32 毫秒][i32 x][i32 y][char 描述[33]][i32 正向]`，毫秒 <= 0 表示收起）。
+///
+/// 源码里是 `MSGID_SHOWPROCESSBAR = 7`，二进制和 ADDSCROLL 一样少一位 → 6。
+/// 待实测：若客户端没反应，先把这个值改成 7 试一次，别改其他地方。
+pub const MISC_MSG_SHOW_PROCESS: u32 = 6;
+
+/// 卷轴图标在客户端里的边长（px）：sub_100246D0 里矩形的宽高都是 36。
+///
+/// 只用于服务端排版推算（例如判断 8 个图标会不会超出窗口），不参与协议。
+pub const DROP_SCROLL_ITEM_SIZE: u32 = 36;
+
+/// 卷轴回调串的长度上限（含结尾 NUL）。
+///
+/// 客户端 LUAADDSCROLL.callback 是 char[65]（源码版），二进制版实测是内联字符串、
+/// 没有固定长度校验；我们按 64 字节 + NUL 发送，和源码版一致，避免超长串。
+pub const DROP_SCROLL_CALLBACK_MAX: usize = 64;
+
 
 /// 客户端报告「地图加载完」。客户端发的是短包 `(5,5,action)`——
 /// THING 动作一般不带 UID，action 落在 body 偏移 4（见伪服 `world_action`）。

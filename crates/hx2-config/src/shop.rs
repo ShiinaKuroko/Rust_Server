@@ -46,14 +46,14 @@ pub struct ShopEntry {
     pub npc_id: u32,
     /// `Object <名字>`。用于和刷怪表的 GBK 名字对齐。
     pub name: String,
-    /// 货架上的物品 ID，已过滤掉 `0` 占位。
+    /// 货架上的物品 ID，保留 `0` 作为空位占位，下标直接对应客户端商店容器的格位号（0..35）。
     pub goods: Vec<i32>,
 }
 
 impl ShopEntry {
-    /// 这页商品里有没有这件货。
+    /// 这页商品里有没有这件货（`0` 是空位占位，永不视为可售商品）。
     pub fn sells(&self, goods_id: i32) -> bool {
-        self.goods.contains(&goods_id)
+        goods_id > 0 && self.goods.contains(&goods_id)
     }
 }
 
@@ -82,7 +82,7 @@ impl ShopTable {
                     let goods: Vec<i32> = npc
                         .prop_i32_list("Goods")
                         .into_iter()
-                        .filter(|goods_id| *goods_id > 0)
+                        .map(|goods_id| goods_id.max(0))
                         .collect();
                     entries.push(ShopEntry {
                         map_id,
@@ -185,7 +185,8 @@ mod tests {
         );
         let entry = table.by_name(8, "杂货店掌柜").expect("按名字应当命中");
         assert_eq!(entry.npc_id, 6000001);
-        assert_eq!(entry.goods.len(), 22, "25 个商品里有 3 个 0 占位");
+        assert_eq!(entry.goods.len(), 25, "含 3 个 0 空位占位共 25 格");
+        assert_eq!(entry.goods.iter().filter(|&&id| id > 0).count(), 22, "实际 22 件商品");
     }
 
     /// 那 3 个编号恰好重合的商人：`NpcID == template_id`。
@@ -207,19 +208,16 @@ mod tests {
         }
     }
 
-    /// `Goods` 里的 0 占位必须丢掉，否则客户端会收到一堆 0 号商品。
+    /// `Goods` 里的 `0` 空位占位必须原样保留以映射客户端格位，但 `sells(0)` 必须返回 false。
     #[test]
-    fn drops_zero_placeholders_in_goods() {
+    fn preserves_zero_placeholders_in_goods() {
         let table = real_table();
         if table.is_empty() {
             return;
         }
-        assert!(
-            table.iter().all(|entry| entry.goods.iter().all(|id| *id > 0)),
-            "商品列表里不允许出现 0"
-        );
         let entry = table.by_name(8, "杂货店掌柜").unwrap();
         assert_eq!(entry.goods.last().copied(), Some(14028));
+        assert_eq!(entry.goods[21..24], [0, 0, 0], "空位占位必须按原下标保留");
         assert!(!entry.sells(0));
         assert!(entry.sells(2000));
     }

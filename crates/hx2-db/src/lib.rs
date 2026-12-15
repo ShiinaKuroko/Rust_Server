@@ -13,7 +13,9 @@
 
 pub mod actor;
 pub mod goods;
+pub mod session_tables;
 pub mod mount;
+pub mod mount_waypoint;
 pub mod user;
 
 use std::path::Path;
@@ -48,7 +50,49 @@ impl Database {
         // WAL 让“写一笔存档”不会阻塞正在跑的查询；内存库不支持，失败不算错。
         let _ = connection.execute_batch("PRAGMA journal_mode = WAL;");
         connection.execute_batch(SCHEMA_SQL)?;
+        // schema.sql 只负责新库；老库缺的列在这里补。
+        Self::ensure_column(
+            &connection,
+            "actor_mounts",
+            "riding_ms",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            &connection,
+            "actor_mounts",
+            "intimacy_tier",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            &connection,
+            "actors",
+            "ride_skill_exp",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(Self { connection })
+    }
+
+    /// 给已有的库补一列（`ALTER TABLE ... ADD COLUMN` 没有 `IF NOT EXISTS`，先查 pragma）。
+    ///
+    /// 表名 / 列名 / 定义全部来自代码里的字面量，不接外部输入，所以这里的 `format!`
+    /// 拼 SQL 没有注入面。新增列时在 `prepare` 里加一行即可，不要另写迁移框架。
+    fn ensure_column(
+        connection: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> rusqlite::Result<()> {
+        let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let existing: String = row.get(1)?;
+            if existing == column {
+                return Ok(());
+            }
+        }
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))
     }
 
     pub fn connection(&self) -> &Connection {
@@ -181,8 +225,8 @@ mod tests {
             names.sort();
             assert_eq!(
                 names,
-                vec!["actor_mounts", "actors", "goods", "users"],
-                "建表脚本就是这四张表"
+                vec!["actor_mount_waypoints", "actor_mounts", "actors", "goods", "users"],
+                "建表脚本就是这五张表"
             );
         }
         clean(&path);

@@ -55,7 +55,7 @@ pub use status::{StatusGroup, StatusLevel, StatusTable};
 pub use cold_time::{ColdTimeEntry, ColdTimeTable};
 pub use skill::{Skill, SkillLevel, SkillTable};
 pub use shop::{ShopEntry, ShopTable};
-pub use spawn::{MonsterSpawn, SpawnBehavior, SpawnTable};
+pub use spawn::{MonsterSpawn, SpawnBehavior, SpawnTable, WanderArea, WanderTable};
 pub use table::{Table, TableError, TableRow};
 
 use std::path::{Path, PathBuf};
@@ -71,6 +71,9 @@ pub struct Config {
     /// NPC 站点。来源是伪服的 NPC坐标.txt（官方那张表同样不在发布包里），
     /// 名字已经按 monster.cse 的 name 列反查成模板 ID，客户端本地有对应模型。
     pub npc: SpawnTable,
+    /// 游荡范围。编辑器逐格涂出来的区域，按 (地图, 出生 x, 出生 y) 挂到怪身上。
+    /// 没涂过的怪不占行，运行时回退到出生点周围的半径游荡。
+    pub wander: WanderTable,
     pub scripts: ScriptTables,  // 整个脚本目录的通用视图：`scripts.table("skill.res")` 之类。
     pub goods: GoodsTable,  // 四张物品表合并后的总表（Equipment / Medicament / Valuables / Warrant）。
     pub skill: SkillTable,  // 四职业技能表，冷却已经按 `ColdTime.res` 接好（`combat_dps` 可以直接用）。
@@ -149,6 +152,10 @@ impl Config {
 
         let spawn = load_spawn_table(directory, "monster_spawns.csv")?;
         let npc = load_spawn_table(directory, "npc_spawns.csv")?;
+        let wander = load_wander_table(directory)?;
+        if !wander.is_empty() {
+            eprintln!("[hx2-config] 游荡范围：共 {} 只怪", wander.len());
+        }
 
         // 技能表 + 冷却表：两个文件都缺时退化成一亿张空表，服务端照常起。
         let skill = {
@@ -238,6 +245,7 @@ impl Config {
             monster,
             spawn,
             npc,
+            wander,
             scripts,
             goods,
             skill,
@@ -249,6 +257,25 @@ impl Config {
             horse,
         })
     }
+}
+
+
+/// 读游荡范围表。缺文件不是错误：没涂过任何范围时是空表。
+fn load_wander_table(directory: &Path) -> Result<WanderTable, ConfigError> {
+    let file_name = "monster_wander.csv";
+    let path = directory.join(file_name);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WanderTable::default())
+        }
+        Err(source) => return Err(ConfigError::Io { path, source }),
+    };
+    let parsed = table::parse(&text).map_err(|source| ConfigError::Table {
+        file: PathBuf::from(file_name),
+        source,
+    })?;
+    Ok(WanderTable::from_table(&parsed))
 }
 
 /// 读一份排布表（刷怪点 / NPC 站点，两者格式相同）。

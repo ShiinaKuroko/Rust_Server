@@ -82,6 +82,9 @@ impl Table {
 
 /// 解析整份表格文本。
 pub fn parse(text: &str) -> Result<Table, TableError> {
+    // Excel / Python 的 utf-8-sig 会在文件头留 BOM，它不算空白也 trim 不掉，
+    // 会让第一列列名变成 "\ufeffmap_id"，按列名取值整张表读成 0 条。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let delimiter = detect_delimiter(text);
     let mut records = split_records(text, delimiter);
 

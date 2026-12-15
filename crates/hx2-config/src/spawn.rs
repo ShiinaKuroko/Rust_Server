@@ -76,6 +76,9 @@ pub struct MonsterSpawn {
     /// 之间沿对角线来回走，`patrol_radius` 失效。
     pub patrol_x2: Option<i16>,
     pub patrol_y2: Option<i16>,
+    /// 巡逻点序列（格坐标），格式 `x,y;x,y;...`，按顺序循环。
+    /// 空 = 不用多点巡逻（回落到 patrol_x2 对角线或半径正方形）。
+    pub patrol_points: Vec<(i16, i16)>,
     /// 面板等级（1 基）覆盖。None = 用模板 `monster.cse` 的 `level + 1`。
     pub level: Option<i32>,
 
@@ -143,6 +146,10 @@ impl SpawnTable {
                     .map(|value| value.clamp(0, 8) as u8),
                 patrol_x2: table.numeric(index, "patrol_x2").map(|value| value as i16),
                 patrol_y2: table.numeric(index, "patrol_y2").map(|value| value as i16),
+                patrol_points: table
+                    .cell(index, "patrol_points")
+                    .map(parse_patrol_points)
+                    .unwrap_or_default(),
                 level: table
                     .numeric(index, "level")
                     .filter(|value| *value > 0)
@@ -193,6 +200,18 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 解析 `x,y;x,y;...` 形式的巡逻点序列。无效片段跳过，空串返回空 vec。
+fn parse_patrol_points(text: &str) -> Vec<(i16, i16)> {
+    text.split(';')
+        .filter_map(|pair| {
+            let mut parts = pair.split(',');
+            let x = parts.next()?.trim().parse::<i16>().ok()?;
+            let y = parts.next()?.trim().parse::<i16>().ok()?;
+            Some((x, y))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,4 +256,89 @@ mod tests {
         let parsed = table::parse(text).expect("解析失败");
         assert_eq!(SpawnTable::from_table(&parsed).len(), 1);
     }
+
+    #[test]
+    fn patrol_points_parse() {
+        assert_eq!(parse_patrol_points("10,20;30,40;50,60"), vec![(10, 20), (30, 40), (50, 60)]);
+        assert_eq!(parse_patrol_points(""), Vec::<(i16, i16)>::new());
+        assert_eq!(parse_patrol_points("1,2;bad;3,4"), vec![(1, 2), (3, 4)]);
+    }
+}
+/// 一只怪的自定义游荡范围（编辑器逐格涂出来的区域）。
+///
+/// 和 MonsterSpawn 分表存：范围是按「哪只怪」（地图 + 出生坐标）挂的，
+/// 一只怪可能有几十上百格，塞进刷怪表会把那一行撑到几百字符、也没法局部改。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WanderArea {
+    pub map_id: i32,
+    pub x: i16,
+    pub y: i16,
+    /// 范围内的格子，按 CSV 里的顺序；服务端只关心「在不在集合里」。
+    pub cells: Vec<(i16, i16)>,
+}
+
+/// 游荡范围表：monster_wander.csv，列 map_id,x,y,cells，
+/// cells 是空格分隔的 x,y。没有涂过范围的怪不占行。
+#[derive(Debug, Default)]
+pub struct WanderTable {
+    areas: std::collections::HashMap<(i32, i16, i16), WanderArea>,
+}
+
+impl WanderTable {
+    pub fn from_table(table: &Table) -> Self {
+        let mut areas = std::collections::HashMap::new();
+        for index in 0..table.row_count() {
+            let (Some(map_id), Some(x), Some(y)) = (
+                table.numeric(index, "map_id"),
+                table.numeric(index, "x"),
+                table.numeric(index, "y"),
+            ) else {
+                continue;
+            };
+            let cells = table
+                .cell(index, "cells")
+                .map(parse_cells)
+                .unwrap_or_default();
+            if cells.is_empty() {
+                continue;
+            }
+            let area = WanderArea {
+                map_id: map_id as i32,
+                x: x as i16,
+                y: y as i16,
+                cells,
+            };
+            areas.insert((area.map_id, area.x, area.y), area);
+        }
+        Self { areas }
+    }
+
+    /// 按出生点反查。没涂过范围返回 None，调用方回退到默认的半径游荡。
+    pub fn get(&self, map_id: i32, x: i16, y: i16) -> Option<&WanderArea> {
+        self.areas.get(&(map_id, x, y))
+    }
+
+    pub fn len(&self) -> usize {
+        self.areas.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.areas.is_empty()
+    }
+}
+
+/// 解析 "12,34 13,34 14,35" 形式的格子串；坏单元格丢掉，不整体报错。
+fn parse_cells(text: &str) -> Vec<(i16, i16)> {
+    let mut cells = Vec::new();
+    for part in text.split_whitespace() {
+        let mut it = part.split(',');
+        let (Some(x), Some(y)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let (Ok(x), Ok(y)) = (x.trim().parse::<i16>(), y.trim().parse::<i16>()) else {
+            continue;
+        };
+        cells.push((x, y));
+    }
+    cells
 }

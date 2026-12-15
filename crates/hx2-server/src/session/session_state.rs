@@ -1,11 +1,9 @@
 //! 一条场景服连接的完整状态。
 //!
-//! 为什么要单独一个结构体，而不是继续散在 `handle_scene` 的局部变量里：
-//! 这些字段原来住在读线程的栈上，而读线程既读包又算业务，边界糊在一起。
-//! 现在读线程只做「读包 → 投命令」，状态全部归世界循环独占，
+//! 读线程只做「读包 → 投命令」，状态全部归世界循环独占；
 //! 业务代码看到的一定是同一时刻的快照，不会读到一半被别人改。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
@@ -25,6 +23,36 @@ pub enum OpenInteraction {
     Depot,
     /// 商人商店——右键背包物品改成「出售」。
     Shop,
+}
+
+/// 当前打开的商店上下文（开窗时记下）。
+///
+/// 0x1045 上行只带 NPC uid，不带商品表；交易前要求 uid 与开窗一致，
+/// 货架与价格一律以这里保存的表项为准，不信任客户端。
+#[derive(Clone, Debug)]
+pub struct OpenShop {
+    pub npc_uid_low: u32,
+    pub npc_uid_high: u32,
+    pub map_id: i32,
+    pub entry: hx2_config::ShopEntry,
+}
+
+/// 按角色 id 找在线连接（`sessions` 的键是连接 id，角色 id 在值里）。
+pub(crate) fn find_session(sessions: &HashMap<u64, SessionState>, actor_id: i32) -> Option<&SessionState> {
+    sessions
+        .values()
+        .find(|session| session.my_actor_id == Some(actor_id as u32))
+}
+
+/// 取在线角色连接的 (peer, writer) 副本；不在线返回 None。
+///
+/// GM 分支和重发逻辑都要「找到连接 → 发一条包」。直接借 SessionState 会和
+/// world_state 的可变借用打架，所以这里只复制日志前缀和写队列句柄。
+pub(crate) fn session_endpoint(
+    sessions: &HashMap<u64, SessionState>,
+    actor_id: i32,
+) -> Option<(String, Sender<Vec<u8>>)> {
+    find_session(sessions, actor_id).map(|session| (session.peer.clone(), session.writer.clone()))
 }
 
 /// 一条连接从 ENTERCODE 到断线的全部可变状态。
@@ -61,6 +89,8 @@ pub struct SessionState {
     pub shutdown: Arc<AtomicBool>,
     /// 当前开着的交互窗口（仓库 / 商店）。见 OpenInteraction。
     pub open_interaction: Option<OpenInteraction>,
+    /// 当前打开商店的 NPC uid 与货架表项；非商店窗口为 None。
+    pub open_shop: Option<OpenShop>,
 }
 
 impl SessionState {
@@ -82,6 +112,7 @@ impl SessionState {
             published: HashSet::new(),
             shutdown,
             open_interaction: None,
+            open_shop: None,
         }
     }
 
