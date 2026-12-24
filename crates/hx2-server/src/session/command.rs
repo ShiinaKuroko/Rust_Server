@@ -267,4 +267,10 @@ pub enum ClientCommand {
     },
     /// 客户端 0x1045 上行：商店买/卖/修理请求（整包原样交给世界循环解析）。
     ShopTrade { connection_id: u64, packet: Vec<u8> },
+
+    /// 客户端 `root = 3` 频道聊天上行（`body` 为不含 root 的原始聊天包体）。
+    Chat { connection_id: u64, body: Vec<u8> },
+
+    /// 客户端 `0x1070` 神魔天赋加点上行。
+    SkillV2Study { connection_id: u64, skill_v2_id: u16 },
 }

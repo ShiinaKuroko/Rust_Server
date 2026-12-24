@@ -38,20 +38,20 @@ pub(crate) const CAST_HUNGER_COST: u32 = 30;
 /// 饥饿度超过这个值不能发动主动技能（+30 会越过 100）。
 pub(crate) const CAST_HUNGER_LIMIT: u32 = 70;
 
-/// 金刚不坏的基础无敌时长。
-pub(crate) const INVINCIBLE_BASE_MS: u64 = 5_000;
+/// 金刚不坏的基础无敌时长（4 秒）。
+pub(crate) const INVINCIBLE_BASE_MS: u64 = 4_000;
 
-/// 学会「人宠合一」后追加的无敌时长。
-pub(crate) const INVINCIBLE_BONUS_MS: u64 = 3_000;
+/// 学会「人宠合一」后追加的无敌时长（+4 秒，合计 8 秒）。
+pub(crate) const INVINCIBLE_BONUS_MS: u64 = 4_000;
 
 /// 无敌状态组：StatusClient.res `Object 无敌 = 884` 的 `ID = 328`（5 档，图标 6021）。
 pub(crate) const INVINCIBLE_STATUS_GROUP: i32 = 328;
 
-/// 无敌状态组里「至少覆盖 5 秒」的那一档（0 基下标，对应 6000ms 档）。
+/// 无敌状态组里 4 秒那一档（1 基，send_status 减 1 后发 0 → StatusClient.res 4000ms 档）。
 pub(crate) const INVINCIBLE_STATUS_LEVEL: i32 = 1;
 
-/// 无敌状态组里「至少覆盖 8 秒」的那一档（0 基下标，对应 8000ms 档）。
-pub(crate) const INVINCIBLE_STATUS_LEVEL_LONG: i32 = 2;
+/// 无敌状态组里 8 秒那一档（1 基，send_status 减 1 后发 2 → StatusClient.res 8000ms 档）。
+pub(crate) const INVINCIBLE_STATUS_LEVEL_LONG: i32 = 3;
 
 /// 普通坐骑的灵兽识途记录槽数。
 pub(crate) const WAYPOINT_SLOTS_BASE: usize = 1;
@@ -72,7 +72,7 @@ pub(crate) enum SkillEffect {
     GroundTeleport,
     /// 强化识途：记录槽 +1（被动）。
     WaypointSlots,
-    /// 人宠合一：无敌时长 +3 秒（被动）。
+    /// 人宠合一：无敌时长延长至 8 秒（被动）。
     InvincibleBonus,
 }
 
@@ -122,7 +122,7 @@ pub(crate) const MOUNT_SKILLS: [MountSkill; 6] = [
         name: "人宠合一",
         active: false,
         effect: SkillEffect::InvincibleBonus,
-        summary: "金刚不坏的无敌时间延长三秒，并解锁210%最高骑乘速度。",
+        summary: "金刚不坏的无敌时间延长至八秒。",
     },
 ];
 
@@ -288,7 +288,7 @@ pub(crate) fn waypoint_slots(record: &MountRecord) -> usize {
     }
 }
 
-/// 无敌时长：会「人宠合一」就多 3 秒。
+/// 无敌时长：基础 4 秒，学会「人宠合一」后延长至 8 秒。
 pub(crate) fn invincible_duration_ms(record: &MountRecord) -> u64 {
     if has_skill(record, "人宠合一") {
         INVINCIBLE_BASE_MS + INVINCIBLE_BONUS_MS

@@ -19,9 +19,15 @@
 //! domain→contract 反向依赖。6 人本地服不值得为它引事件总线，保持现状。
 
 pub(crate) mod actor;
+pub(crate) mod chat;
+pub(crate) mod combat;
 pub(crate) mod item;
+pub(crate) mod monster;
 pub(crate) mod mount;
 pub(crate) mod notice;
+pub(crate) mod npc;
+pub(crate) mod shenmo;
 pub(crate) mod skill;
 pub(crate) mod status;
+pub(crate) mod task;
 pub(crate) mod world;

@@ -18,11 +18,64 @@ pub const CMD_ROOT_INITIALIZE: u16 = 0x16;
 /// `MAINACTION_MSGID_PLAYERLOGOUT`（46），version.1 用 0x10xx 号段，两者不能互换。
 pub const ACTION_PLAYER_LOGOUT: u16 = 0x102A;
 
-/// 客户端 PK 按钮（C→S）：`[6 头][u16 子类型][u8 模式]`，包长 9。子类型 5 切模式、3/4 查信息（不回）。
+/// 客户端与服务端共用的 PK / 阵营关系通道（动作号 4159 = `0x103F`）。
 ///
-/// 依据 `PKClient.dll!0x1000C7E0`（`sub_1000CB90(4159)` 写头 + `v9[0]=5` + 模式）。
-/// **模式是纯客户端本地状态**（`CPlayerPKManager+21`，0..=5 循环）：全模块没有任何下行设模式路径，
-pub const ACTION_PK_MODE: u16 = 0x103F;  // 重登一律回 0，服务端只能记录不能恢复。
+/// 依据 `PKClient.dll` 实测反汇编：
+/// - `CPlayerPKManager::OnAction`（`0x1000B4E0`）接收下行 `[u16 subcmd][payload]`：
+///   - `subcmd = 2`：`[i32 20][20 * i32]`（共 86 字节），写入 `Part[13] + 0x0C` 的 20 格阵营好感度表；
+///     `CanAttack` 链（`0x100091C0 -> 0x100090C0 -> 0x1000A5D0 -> 0x1000BCC0 -> 0x1000D160`）
+///     判定 `rel < -50` 才显示红圈并允许攻击。
+///   - `subcmd = 6`：`[u8 pk_mode]`（共 3 字节），调用 `sub_100098B0(this + 46, mode, 1)` 同步 PK 模式。
+/// - 上行请求：
+///   - `subcmd = 3`（`0x1000C540`）：本地主角初始化时请求 20 格阵营好感度表；
+///   - `subcmd = 4`（`0x1000C690`）：本地主角初始化时请求当前 PK 模式；
+///   - `subcmd = 5`（`0x1000C7E0`）：点击 PK 按钮切换模式，body 为 `[u16 5][u8 mode]`。
+pub const ACTION_PK_MODE: u16 = 0x103F;
+
+/// `0x103F` 子命令：S→C 下发 20 格阵营好感度表。
+pub const PK_SUBCMD_CAMP_RELATIONS: u16 = 2;
+/// `0x103F` 子命令：C→S 请求 20 格阵营好感度表（`PKClient!0x1000C540`）。
+pub const PK_SUBCMD_REQ_CAMP_RELATIONS: u16 = 3;
+/// `0x103F` 子命令：C→S 请求当前 PK 模式（`PKClient!0x1000C690`）。
+pub const PK_SUBCMD_REQ_MODE: u16 = 4;
+/// `0x103F` 子命令：C→S 玩家切换 PK 模式（`PKClient!0x1000C7E0`）。
+pub const PK_SUBCMD_SET_MODE: u16 = 5;
+/// `0x103F` 子命令：S→C 同步 PK 模式（`PKClient!0x1000B4E0` case 6）。
+pub const PK_SUBCMD_SYNC_MODE: u16 = 6;
+
+/// `CPlayerPKManager`（`Part[13]`）阵营好感度槽位数。
+pub const CAMP_RELATION_SLOTS: usize = 20;
+/// `0x103F` 子命令 2 body 长度：`u16 subcmd` + `i32 count(20)` + `20 * i32` = 86 字节。
+pub const PK_CAMP_RELATIONS_BODY_LEN: usize = 86;
+
+/// 华夏阵营默认 20 格好感度表（对应 `server/data/Scp/camp.cse` 第 1 行华夏阵营）：
+/// 槽 0（怪物阵营）= -100，槽 1..=5（华夏/百果/鲛衣/NPC/召唤兽）= 100，其余槽 = 0。
+pub const DEFAULT_PLAYER_CAMP_RELATIONS: [i32; CAMP_RELATION_SLOTS] = [
+    -100, 100, 100, 100, 100, 100, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// 编码 S→C `0x103F` 子命令 2 body：`[u16 2][i32 20][20 * i32]`（86 字节，小端）。
+pub fn encode_pk_camp_relations_body(
+    relations: &[i32; CAMP_RELATION_SLOTS],
+) -> [u8; PK_CAMP_RELATIONS_BODY_LEN] {
+    let mut out = [0u8; PK_CAMP_RELATIONS_BODY_LEN];
+    out[0..2].copy_from_slice(&PK_SUBCMD_CAMP_RELATIONS.to_le_bytes());
+    out[2..6].copy_from_slice(&(CAMP_RELATION_SLOTS as i32).to_le_bytes());
+    for (idx, value) in relations.iter().enumerate() {
+        let start = 6 + idx * 4;
+        out[start..start + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// 编码 S→C `0x103F` 子命令 6 body：`[u16 6][u8 mode]`（3 字节）。
+pub fn encode_pk_mode_sync_body(mode: u8) -> [u8; 3] {
+    let mut out = [0u8; 3];
+    out[0..2].copy_from_slice(&PK_SUBCMD_SYNC_MODE.to_le_bytes());
+    out[2] = mode;
+    out
+}
 
 /// 客户端上报角色级 UI 设置（C→S）：`[6 头][80 字节设置]`，包长 86。
 ///
@@ -109,3 +162,51 @@ pub const SELECTACTOR_SC_CHECK_ACTOR: u16 = 8;
 // 登录包整体异或的参数（SrcLogin/LoginServer/LoginStatus.cpp 的 UnEncryptSingle_Xor 调用）。
 pub const LOGIN_PACKET_XOR_START: u8 = 0x25;
 pub const LOGIN_PACKET_XOR_ADD: u8 = 0x21;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{THING_ACTION_HEAD_LEN, encode_thing_action};
+
+    #[test]
+    fn pk_camp_relations_body_layout() {
+        let body = encode_pk_camp_relations_body(&DEFAULT_PLAYER_CAMP_RELATIONS);
+        assert_eq!(body.len(), PK_CAMP_RELATIONS_BODY_LEN);
+        assert_eq!(u16::from_le_bytes([body[0], body[1]]), PK_SUBCMD_CAMP_RELATIONS);
+        assert_eq!(
+            i32::from_le_bytes([body[2], body[3], body[4], body[5]]),
+            CAMP_RELATION_SLOTS as i32
+        );
+        // 槽 0（怪物阵营）= -100，在偏移 6..10。
+        assert_eq!(
+            i32::from_le_bytes([body[6], body[7], body[8], body[9]]),
+            -100
+        );
+        // 槽 1..=5（华夏/百果/鲛衣/NPC/召唤兽）= 100，在偏移 10..30。
+        for slot in 1..=5 {
+            let off = 6 + slot * 4;
+            assert_eq!(
+                i32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]),
+                100
+            );
+        }
+        // 槽 6..20 = 0，在偏移 30..86。
+        assert!(body[30..86].iter().all(|&b| b == 0));
+
+        let mut packet = [0u8; 128];
+        let len = encode_thing_action(1, ACTION_PK_MODE, &body, &mut packet).unwrap();
+        assert_eq!(len, THING_ACTION_HEAD_LEN + PK_CAMP_RELATIONS_BODY_LEN);
+        assert_eq!(len, 100);
+    }
+
+    #[test]
+    fn pk_mode_sync_body_layout() {
+        let body = encode_pk_mode_sync_body(2);
+        assert_eq!(body, [6, 0, 2]);
+
+        let mut packet = [0u8; 32];
+        let len = encode_thing_action(1, ACTION_PK_MODE, &body, &mut packet).unwrap();
+        assert_eq!(len, THING_ACTION_HEAD_LEN + 3);
+        assert_eq!(len, 17);
+    }
+}

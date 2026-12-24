@@ -23,8 +23,8 @@ use crate::session::{AppState, POINTS};
 
 use super::skill::{
     has_skill, invincible_duration_ms, skill_at, Dice, SkillEffect,
-    CAST_HUNGER_COST, CAST_HUNGER_LIMIT, CAST_LEAD_MS, INVINCIBLE_STATUS_GROUP,
-    INVINCIBLE_STATUS_LEVEL, INVINCIBLE_STATUS_LEVEL_LONG,
+    CAST_HUNGER_COST, CAST_HUNGER_LIMIT, CAST_LEAD_MS, INVINCIBLE_BASE_MS,
+    INVINCIBLE_STATUS_GROUP, INVINCIBLE_STATUS_LEVEL, INVINCIBLE_STATUS_LEVEL_LONG,
 };
 use super::MOUNT_HUNGER_MAX;
 
@@ -42,6 +42,57 @@ pub(crate) struct PendingCast {
     /// `MOUNT_SKILLS` 的下标。
     pub(crate) skill_index: usize,
     pub(crate) ready_at_ms: u64,
+    /// 无影神行专用：玩家左键点击的目标坐标，读条完成后瞬移到其周边最近可走格。
+    pub(crate) target: Option<POINTS>,
+}
+
+/// 自定义杂项事件 ID（0x105B）：锁定/恢复客户端桌面光标（WndMgr.dll .hx2 补丁拦截槽 14）。
+pub(crate) const MISC_MSG_SET_CURSOR: u32 = 14;
+
+/// 无影神行待命时使用的技能选地光标 ID（13 = CursorType 新增的 CT_SKILL -> Cursor\ct_attack.tga；0 = 恢复默认箭头）。
+pub(crate) const GROUND_TELEPORT_CURSOR_ID: u32 = 13;
+
+/// 客户端停止移动包（ThingClient!sub_10016E80，载荷 4B `[i16 x][i16 y]`：定回当前格并停止本地英雄移动命令）。
+const ACTION_STOP_MOVE: u16 = 0x1004;
+
+/// 通知客户端切换或恢复桌面光标（`cursor_id == 0` 解除锁定并恢复箭头）。
+pub(crate) fn send_cursor_mode(
+    writer: &Sender<Vec<u8>>,
+    actor_id: i32,
+    cursor_id: u32,
+) -> io::Result<()> {
+    let mut packet = Vec::with_capacity(22);
+    packet.extend_from_slice(&CMD_ROOT_THING.to_le_bytes());
+    packet.extend_from_slice(&THING_MAIN_ACTION.to_le_bytes());
+    packet.extend_from_slice(&(actor_id as u32).to_le_bytes());
+    packet.extend_from_slice(&0u32.to_le_bytes());
+    packet.extend_from_slice(&THING_ACTION_EVENT.to_le_bytes());
+    packet.extend_from_slice(&MISC_MSG_SET_CURSOR.to_le_bytes());
+    packet.extend_from_slice(&cursor_id.to_le_bytes());
+    send_via(writer, &packet)
+}
+
+/// 组一条 0x1004 停止移动包（14B 动作头 + 4B 坐标载荷），将角色钉在指定格并停止客户端本地移动。
+fn build_stop_packet(actor_id: i32, tile: POINTS) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(18);
+    packet.extend_from_slice(&CMD_ROOT_THING.to_le_bytes());
+    packet.extend_from_slice(&THING_MAIN_ACTION.to_le_bytes());
+    packet.extend_from_slice(&(actor_id as u32).to_le_bytes());
+    packet.extend_from_slice(&0u32.to_le_bytes());
+    packet.extend_from_slice(&ACTION_STOP_MOVE.to_le_bytes());
+    packet.extend_from_slice(&tile.x.to_le_bytes());
+    packet.extend_from_slice(&tile.y.to_le_bytes());
+    packet
+}
+
+/// 发送 0x1004 停止移动包，防止角色在读条期间继续沿客户端本地路径移动。
+pub(crate) fn send_stop_at(
+    writer: &Sender<Vec<u8>>,
+    actor_id: i32,
+    tile: POINTS,
+) -> io::Result<()> {
+    let packet = build_stop_packet(actor_id, tile);
+    send_via(writer, &packet)
 }
 
 /// 组一条「显示进度条」包。
@@ -136,6 +187,20 @@ pub(crate) fn start_cast(
         return Ok(false);
     }
 
+    // 无影神行：先切蓝光光标等待玩家左键点击目的地，点中地面后再扣饥饿度并开始读条。
+    if skill.effect == SkillEffect::GroundTeleport {
+        world_state.mount.ground_teleport.insert(i64::from(actor_id));
+        let _ = send_cursor_mode(writer, actor_id, GROUND_TELEPORT_CURSOR_ID);
+        push_system_message(
+            writer,
+            actor_id,
+            NOTICE_TYPE_FLOAT,
+            "无影神行：请左键点击目的地",
+        )?;
+        println!("[{peer}]   无影神行 → 待命，已切换蓝光光标等待选点");
+        return Ok(true);
+    }
+
     // 饥饿度在「发动」这一刻就扣，不等读条结束 —— 读条中途掉线也照样消耗。
     let before = record.hunger;
     let mut updated = record.clone();
@@ -147,6 +212,24 @@ pub(crate) fn start_cast(
             .map_err(|_| io::Error::other("数据库锁被毒化"))?;
         hx2_db::mount::save(&database, actor_id, &updated)
             .map_err(|error| io::Error::other(format!("写坐骑失败: {error}")))?;
+    }
+    if updated.hunger >= MOUNT_HUNGER_MAX
+        && world_state.mount.riding.contains_key(&i64::from(actor_id))
+    {
+        push_system_message(
+            writer,
+            actor_id,
+            NOTICE_TYPE_FLOAT,
+            &format!("坐骑已极度饥饿（{MOUNT_HUNGER_MAX}/{MOUNT_HUNGER_MAX}），强制解除骑乘"),
+        )?;
+        let _ = super::ride_down(
+            state,
+            world_state,
+            peer,
+            ThingId(i64::from(actor_id)),
+            actor_id as u32,
+            writer,
+        );
     }
 
     let packet = build_process_packet(
@@ -170,11 +253,119 @@ pub(crate) fn start_cast(
         peer: peer.to_string(),
         skill_index,
         ready_at_ms: now_ms().saturating_add(CAST_LEAD_MS),
+        target: None,
     });
 
     println!(
         "[{peer}]   坐骑技能 {} 开始读条 {}ms，饥饿度 {} → {}",
         skill.name, CAST_LEAD_MS, before, updated.hunger
+    );
+    Ok(true)
+}
+
+/// 无影神行选定目的地后发起读条：扣 30 饥饿度、播放 1.5 秒进度条，读条期间禁止移动，
+/// 到期后自动吸附到目标周边最近可走格并瞬移过去。
+pub(crate) fn start_ground_teleport_cast(
+    state: &Arc<AppState>,
+    world_state: &mut WorldState,
+    peer: &str,
+    actor_id: i32,
+    uid: u32,
+    target: POINTS,
+    writer: &Sender<Vec<u8>>,
+) -> io::Result<bool> {
+    let Some(skill_index) = super::skill::MOUNT_SKILLS
+        .iter()
+        .position(|s| s.effect == SkillEffect::GroundTeleport)
+    else {
+        return Ok(false);
+    };
+    let Some(skill) = skill_at(skill_index) else {
+        return Ok(false);
+    };
+    let Some(record) = super::panel::load_mount(state, actor_id) else {
+        push_system_message(writer, actor_id, NOTICE_TYPE_FLOAT, "当前没有骑乘灵兽")?;
+        return Ok(false);
+    };
+    if !has_skill(&record, skill.name) {
+        push_system_message(
+            writer,
+            actor_id,
+            NOTICE_TYPE_FLOAT,
+            &format!("还没有领悟{}", skill.name),
+        )?;
+        return Ok(false);
+    }
+    if record.hunger > CAST_HUNGER_LIMIT {
+        push_system_message(
+            writer,
+            actor_id,
+            NOTICE_TYPE_FLOAT,
+            &format!(
+                "骑灵饥饿度 {}，发动技能需要消耗 {CAST_HUNGER_COST} 点，请先喂食",
+                record.hunger
+            ),
+        )?;
+        return Ok(false);
+    }
+
+    let before = record.hunger;
+    let mut updated = record.clone();
+    updated.hunger = updated.hunger.saturating_add(CAST_HUNGER_COST).min(MOUNT_HUNGER_MAX);
+    {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| io::Error::other("数据库锁被毒化"))?;
+        hx2_db::mount::save(&database, actor_id, &updated)
+            .map_err(|error| io::Error::other(format!("写坐骑失败: {error}")))?;
+    }
+    if updated.hunger >= MOUNT_HUNGER_MAX
+        && world_state.mount.riding.contains_key(&i64::from(actor_id))
+    {
+        push_system_message(
+            writer,
+            actor_id,
+            NOTICE_TYPE_FLOAT,
+            &format!("坐骑已极度饥饿（{MOUNT_HUNGER_MAX}/{MOUNT_HUNGER_MAX}），强制解除骑乘"),
+        )?;
+        let _ = super::ride_down(
+            state,
+            world_state,
+            peer,
+            ThingId(i64::from(actor_id)),
+            actor_id as u32,
+            writer,
+        );
+    }
+
+    let packet = build_process_packet(
+        uid,
+        CAST_LEAD_MS as i32,
+        PROCESS_BAR_X,
+        PROCESS_BAR_Y,
+        &encode_gbk(skill.name),
+        true,
+    );
+    send_via(writer, &packet)?;
+
+    world_state
+        .mount
+        .casts
+        .retain(|cast| cast.actor_id != actor_id);
+    world_state.mount.casts.push(PendingCast {
+        actor_id,
+        uid,
+        peer: peer.to_string(),
+        skill_index,
+        ready_at_ms: now_ms().saturating_add(CAST_LEAD_MS),
+        target: Some(target),
+    });
+
+    let (to_x, to_y) = (target.x, target.y);
+    println!(
+        "[{peer}]   无影神行选点 ({to_x},{to_y}) 开始读条 {}ms，饥饿度 {} → {}",
+        CAST_LEAD_MS, before, updated.hunger
     );
     Ok(true)
 }
@@ -219,7 +410,7 @@ fn apply_cast(
     match skill.effect {
         SkillEffect::Waypoints => {
             let html = super::build_waypoints_html(state, actor_id, "")?;
-            crate::session::contract::interact::send_interact_html(
+            crate::session::domain::notice::send_interact_html(
                 peer,
                 "灵兽识途",
                 &html,
@@ -230,13 +421,22 @@ fn apply_cast(
         SkillEffect::RandomTeleport => {
             match random_tile(state, world_state, actor_id, cast.uid) {
                 Some(target) => {
-                    let (to_x, to_y) = (target.x, target.y);
+                    let map_id = world_state
+                        .world
+                        .map_of(ThingId(i64::from(actor_id)))
+                        .unwrap_or(0);
+                    let (show_x, show_y) = super::command::tile_to_display_coord(
+                        state,
+                        map_id,
+                        i32::from(target.x),
+                        i32::from(target.y),
+                    );
                     teleport_with_broadcast(state, world_state, peer, actor_id, target)?;
                     push_system_message(
                         &writer,
                         actor_id,
                         NOTICE_TYPE_FLOAT,
-                        &format!("五行遁甲：已传送到({to_x},{to_y})"),
+                        &format!("五行遁甲：已传送到({show_x},{show_y})"),
                     )?;
                 }
                 None => {
@@ -259,14 +459,27 @@ fn apply_cast(
             }
         }
         SkillEffect::GroundTeleport => {
-            world_state.mount.ground_teleport.insert(i64::from(actor_id));
-            push_system_message(
-                &writer,
-                actor_id,
-                NOTICE_TYPE_FLOAT,
-                "无影神行：点地面即可瞬移到该处",
-            )?;
-            println!("[{peer}]   无影神行 → 待命，等下一次点地面");
+            if let Some(raw_target) = cast.target {
+                let thing = ThingId(i64::from(actor_id));
+                let dest = world_state
+                    .world
+                    .map_of(thing)
+                    .and_then(|map_id| world_state.world.map(map_id))
+                    .and_then(|map| map.nearest_walkable(raw_target, 8));
+                match dest {
+                    Some(walkable) => {
+                        teleport_with_broadcast(state, world_state, peer, actor_id, walkable)?;
+                    }
+                    None => {
+                        push_system_message(
+                            &writer,
+                            actor_id,
+                            NOTICE_TYPE_FLOAT,
+                            "目标位置附近无法落脚",
+                        )?;
+                    }
+                }
+            }
         }
         // 被动技能进不了读条队列（start_cast 已挡），这里只是把枚举写全。
         SkillEffect::WaypointSlots | SkillEffect::InvincibleBonus => {}
@@ -313,7 +526,7 @@ fn random_tile(
     None
 }
 
-/// 同图传送 + 广播（与 GM 传送同一条路径）。
+/// 同图传送 + 广播（与 GM 传送同一条路径，用于全图远距离传送如五行遁甲 / 灵兽识途 / 无影神行）。
 pub(crate) fn teleport_with_broadcast(
     state: &Arc<AppState>,
     world_state: &mut WorldState,
@@ -346,7 +559,7 @@ fn grant_invincible(
     writer: &Sender<Vec<u8>>,
 ) -> io::Result<()> {
     let now_ms = now_ms();
-    let level = if duration_ms > 6_000 {
+    let level = if duration_ms > INVINCIBLE_BASE_MS {
         INVINCIBLE_STATUS_LEVEL_LONG
     } else {
         INVINCIBLE_STATUS_LEVEL
@@ -360,9 +573,17 @@ fn grant_invincible(
         next_pulse_ms: 0,
         hp_per_pulse: 0,
         mp_per_pulse: 0,
+        pulse_interval_ms: hx2_actor::status::PULSE_INTERVAL_MS,
         bonuses: hx2_actor::status::StatusBonuses::default(),
         sent_to_client: true,
-        low_time_warned: false,
+        mana_shield_pct: 0,
+        is_shape_toggle: false,
+        invincible: false,
+        invisible: false,
+        blocks_attack: false,
+        end_start: None,
+        total_duration_ms: duration_ms,
+        low_time_warned: duration_ms <= hx2_actor::status::LOW_TIME_WARN_MS,
     };
     crate::session::domain::status::send_status(
         writer,
@@ -372,12 +593,14 @@ fn grant_invincible(
         crate::session::domain::status::STATUS_ADD,
     )?;
     // 服务端记账：状态列表是判定的唯一依据（怪物攻击玩家的链路以后从这里读）。
-    world_state
+    // 先清掉同组旧无敌，避免旧条目提前到期发 STATUS_REMOVE 把新无敌冲掉。
+    let list = world_state
         .status
         .lists
         .entry(i64::from(actor_id))
-        .or_default()
-        .push(status);
+        .or_default();
+    list.retain(|existing| existing.group_id != INVINCIBLE_STATUS_GROUP);
+    list.push(status);
     push_system_message(
         writer,
         actor_id,
@@ -413,6 +636,15 @@ mod tests {
             1500
         );
         assert_eq!(packet.len(), 14 + 4 + 4 + 4 + 4 + 33 + 4);
+    }
+
+    #[test]
+    fn stop_packet_matches_0x1004_4b_layout() {
+        let packet = build_stop_packet(42, POINTS::new(126, 276));
+        assert_eq!(packet.len(), 14 + 4);
+        assert_eq!(u16::from_le_bytes([packet[12], packet[13]]), 0x1004);
+        assert_eq!(i16::from_le_bytes([packet[14], packet[15]]), 126);
+        assert_eq!(i16::from_le_bytes([packet[16], packet[17]]), 276);
     }
 
     #[test]

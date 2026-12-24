@@ -48,22 +48,23 @@ pub use potion::{
     burst_hp, burst_mp, hot_hp, hot_mp, regen_per_second, BURST_COOLDOWN, HOT_DURATION,
 };
 pub use job_profile::{combine as combine_job_stance, job_profile, stance_profile, JobProfile, Stance};
-pub use shenmo::{shenmo_bonus, ShenmoBonus, SHENMO_MAX_LEVEL};
+pub use shenmo::{shenmo_bonus, shenmo_tier_index, ShenmoBonus, TrainPermanentBonus, SHENMO_MAX_LEVEL};
 pub use level::{LevelCurve, LevelRow, LevelTable, LevelUpOutcome};
 pub use combat::{
     // 原厂减法模型（对照用）
     damage_expected, damage_with_roll, hit_rate, level_hit_penalty, level_suppress,
     resist_reduction, AttackInput, MIN_HIT_RATE, PER_BASE,
     // V1 乘法模型（实际结算）
-    choose_damage_kind, damage_v1, damage_v1_roll, defense_reduction, level_dodge_bonus,
-    level_gap, level_resist_multiplier, level_suppress_damage, DamageElement, DamageInput,
-    DamageKind,
+    choose_damage_kind, damage_v1, damage_v1_roll, damage_v1_roll_detailed, defense_reduction,
+    level_dodge_bonus, level_gap, level_resist_multiplier, level_suppress_damage, DamageElement,
+    DamageInput, DamageKind, DamageRollOutcome,
     DEFENSE_K_BASE, DEFENSE_K_PER_LEVEL, DEFENSE_REDUCTION_CAP, V1_LEVEL_DODGE_CAP,
     V1_LEVEL_DODGE_PER_LEVEL, V1_LEVEL_RESIST_PER_LEVEL, V1_LEVEL_SUPPRESS_CAP,
     V1_LEVEL_SUPPRESS_COEFFICIENT, V1_LEVEL_SUPPRESS_EXPONENT, V1_LEVEL_SUPPRESS_FREE,
 };
 pub use status::{
-    status_impact, ActiveStatus, StatusBonuses, StatusImpact, UnsupportedEffect, PULSE_INTERVAL_MS,
+    apply_hybrid_skill_buff, hybrid_monster_debuff, status_impact, ActiveStatus,
+    HybridMonsterDebuff, StatusBonuses, StatusImpact, UnsupportedEffect, PULSE_INTERVAL_MS,
 };
 pub use prop::{
     ActorProp, PropBonus, COMMA_TIME_MIN, MOVE_SPEED_MAX, MOVE_SPEED_MIN, SPEED_DIVIDEND,

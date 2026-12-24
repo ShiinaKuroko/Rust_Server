@@ -102,14 +102,21 @@ pub const MONSTER_SPEED_OFFSET: usize = 0x30;
 ///
 /// 勘误：这里原来写的是 `direction`。服务端把朝向写进 `+0x34` 后，客户端一律
 /// 读成移速等级（四个测速 NPC 都是 direction=4 → 等级 4），所以动画速度完全一样。
-/// 朝向走移动包（0x1003），不靠公共上下文。
+/// 朝向实际位于 `+0x3C`（见 `MONSTER_DIR_OFFSET`）。
 pub const MONSTER_SPEED_LEVEL_OFFSET: usize = 0x34;
-/// 等级槽（实验，2026-12-01）。68 字节结构里 0x38 / 0x40 一直空着，
-/// 客户端头顶那个圆形数字（玩家是等级）在怪物身上是 100，
-/// 对应模板 2000036 的 `monster.cse` level=99（1 基 100）。
-/// 0x38 试过，客户端仍显示 100（模板 99+1），未生效；改试 0x40。
-pub const MONSTER_LEVEL_OFFSET: usize = 0x40;
-pub const MONSTER_CAMP_OFFSET: usize = 0x3C;
+/// 阵营/氏族属性（`prop 2005`，4 字节 u32 小端）。
+///
+/// 实证：`ThingClient!sub_10015580`（`CMonster::SetPropNum`）与 `sub_100156D0`
+/// （`CMonster::GetPropNum`）均将 `prop 2005` 映射到 `this+20`（即上下文 `+0x40`）。
+/// 怪物等级（`prop 4`）由客户端从本地 `monster.cse` 模板表读取，不走 `+0x40`。
+pub const MONSTER_CAMP_OFFSET: usize = 0x40;
+/// 朝向（`nDir`，4 字节 u32 小端，0..=7）。
+///
+/// 实证：`ThingClient!sub_10015C50`（`CMonster::CreateView`）读取 `this_1[19]`
+/// （即公共上下文 `+0x3C`，对应 `CMonster::GetPropNum(59)` / `case 0x3Bu`），
+/// 传给 `sub_10019950` -> `BasicSys!sub_1001B980` 写入 `m_nDir`（`*(this + 33880)`）。
+/// 阵营 `camp` 由客户端从本地 `monster.cse` 模板表读取（`dst[15]`），不走 `+0x3C`。
+pub const MONSTER_DIR_OFFSET: usize = 0x3C;
 
 /// 移速等级 → 每格动画时长（毫秒）。索引就是等级 0..8。
 ///
@@ -319,9 +326,9 @@ pub struct MonsterState {
     /// 服务端不填就是 0，客户端会把怪物当「几乎不走」—— 2026-11-27 用户报的
     /// 「速度像乌龟」就是这个原因。
     pub move_speed: i16,
-    /// 移动模式：0 走 / 1 跑 / 2 坐（客户端属性 39，公共上下文 `+0x30`）。
+    /// 移动模式：0 走 / 1 跑 / 2 坐 / 3 骑乘（CMonster 骑乘态，客户端属性 39，公共上下文 `+0x30`）。
     ///
-    /// 客户端按它选步长/帧时长表，是「走还是跑」的真正开关。
+    /// 客户端按它选步长/帧时长表，是「走/跑/坐/骑乘」的真正开关。
     pub move_mode: u8,
     /// 移速等级 0~8（客户端属性 40，公共上下文 `+0x34`）。
     ///
@@ -472,7 +479,7 @@ impl Thing {
     /// 设移动模式：0 走 / 1 跑 / 2 坐（客户端属性 39）。
     pub fn set_move_mode(&mut self, mode: u8) {
         if let Some(monster) = self.monster.as_mut() {
-            monster.move_mode = mode.min(2);
+            monster.move_mode = mode.min(3);
         }
     }
 
@@ -625,8 +632,11 @@ impl Thing {
         }
     }
 
-    pub fn set_direction(&mut self, direction: u8) {  // 设置方向（写入快照，广播时客户端看这个）
+    pub fn set_direction(&mut self, direction: u8) {  // 设置方向（写入快照；怪物同步写进公共上下文 `+0x3C`）
         self.snapshot.nDir = direction as u8;
+        if let Some(monster) = self.monster.as_mut() {
+            monster.direction = u32::from(direction & 7);
+        }
     }
 
     pub fn set_action_state(&mut self, state: u8) {  // 设置当前动作状态（`enCrt_State_*`，写入快照）
@@ -701,8 +711,8 @@ impl Thing {
         body
     }
 
-    /// 68 字节 `CMonster` 公共上下文，照抄伪服 npc.py:56 build_monster_public_context：
-    /// name[32] / x u16 / y u16 / hp u32 / mp u32 / template_id u32 / 空 4B / direction u32 / 空 4B / camp u8。
+    /// 68 字节 `CMonster` 公共上下文：
+    /// name[32] / x u16 / y u16 / hp u32 / mp u32 / template_id u32 / move_mode u32 / speed_level u32 / 空 4B / dir u32 / level u32。
     fn monster_body(&self, monster: MonsterState) -> Vec<u8> {
         let (tile_x, tile_y) = (self.tile.x, self.tile.y);
         let mut body = vec![0u8; MONSTER_PUBLIC_CONTEXT_LEN];
@@ -727,15 +737,16 @@ impl Thing {
             .copy_from_slice(&(i32::from(monster.move_mode)).to_le_bytes());
         body[MONSTER_SPEED_LEVEL_OFFSET..MONSTER_SPEED_LEVEL_OFFSET + 4]
             .copy_from_slice(&(monster.speed_level as i32).to_le_bytes());
-        // 等级槽实验：CSV 填了 level 就写进 0x38，否则保持 0（客户端用本地表）。
-        body[MONSTER_LEVEL_OFFSET..MONSTER_LEVEL_OFFSET + 4]
-            .copy_from_slice(&monster.level.to_le_bytes());
+        // `+0x40` 是 prop 2005（阵营/氏族），野外怪和敌对木桩必须写 camp=0，不能被 level 覆盖。
+        body[MONSTER_CAMP_OFFSET..MONSTER_CAMP_OFFSET + 4]
+            .copy_from_slice(&u32::from(monster.camp).to_le_bytes());
         // 速度字段扫描：把 move_speed 写到指定偏移，用来反查客户端真正读的那一格。
         let offset = monster.nms_offset as usize;
         if monster.nms_offset > 0 && offset + 4 <= MONSTER_PUBLIC_CONTEXT_LEN {
             body[offset..offset + 4].copy_from_slice(&i32::from(monster.move_speed).to_le_bytes());
         }
-        body[MONSTER_CAMP_OFFSET] = monster.camp;
+        let dir = monster.direction % 8;
+        body[MONSTER_DIR_OFFSET..MONSTER_DIR_OFFSET + 4].copy_from_slice(&dir.to_le_bytes());
         body
     }
 }
@@ -846,11 +857,10 @@ mod tests {
         assert_eq!(u32::from_le_bytes(body[0x24..0x28].try_into().unwrap()), 1265);
         assert_eq!(u32::from_le_bytes(body[0x28..0x2C].try_into().unwrap()), 30);
         assert_eq!(u32::from_le_bytes(body[0x2C..0x30].try_into().unwrap()), 7);
-        // 0x30 = 移动模式（默认 0 = 走）；0x34 = 移速等级（默认 3）。
-        // 构造时传的 direction=6 不再写进公共上下文 —— 朝向走移动包。
+        // 0x30 = 移动模式（默认 0 = 走）；0x34 = 移速等级（默认 3）；0x3C = 朝向（direction=6）。
         assert_eq!(&body[0x30..0x34], &[0, 0, 0, 0]);
         assert_eq!(u32::from_le_bytes(body[0x34..0x38].try_into().unwrap()), 3);
-        assert_eq!(body[0x3C], 2);
+        assert_eq!(u32::from_le_bytes(body[0x3C..0x40].try_into().unwrap()), 6);
     }
 
     /// 0x30 放移动模式、0x34 放移速等级；发包间隔走独立的 `step_ms`。
@@ -886,7 +896,16 @@ mod tests {
             ),
             6
         );
-        // 模式超过 2 截到 2，等级超过 8 截到 8。
+        // 模式 3（CMonster 骑乘态）原样写入 +0x30。
+        thing.set_move_mode(3);
+        let body = thing.public_body();
+        assert_eq!(
+            i32::from_le_bytes(
+                body[MONSTER_SPEED_OFFSET..MONSTER_SPEED_OFFSET + 4].try_into().unwrap()
+            ),
+            3
+        );
+        // 模式超过 3 截到 3，等级超过 8 截到 8。
         thing.set_move_mode(99);
         thing.set_speed_level(99);
         let body = thing.public_body();
@@ -894,7 +913,7 @@ mod tests {
             i32::from_le_bytes(
                 body[MONSTER_SPEED_OFFSET..MONSTER_SPEED_OFFSET + 4].try_into().unwrap()
             ),
-            2
+            3
         );
         assert_eq!(
             i32::from_le_bytes(
@@ -1019,5 +1038,33 @@ mod tests {
         let body = thing.public_body();
         assert_eq!(body[4], 6);
         assert_eq!(body[5], 3);
+    }
+
+    #[test]
+    fn monster_direction_lands_at_0x3c() {
+        let mut thing = Thing::monster(
+            ThingId(42),
+            10051,
+            8,
+            POINTS::new(54, 372),
+            b"test",
+            100,
+            100,
+            5,
+            4,
+        );
+        let body = thing.public_body();
+        assert_eq!(
+            &body[MONSTER_DIR_OFFSET..MONSTER_DIR_OFFSET + 4],
+            &5u32.to_le_bytes(),
+            "+0x3C 必须写入朝向 direction，而不是 camp"
+        );
+
+        thing.set_direction(3);
+        let body = thing.public_body();
+        assert_eq!(
+            &body[MONSTER_DIR_OFFSET..MONSTER_DIR_OFFSET + 4],
+            &3u32.to_le_bytes()
+        );
     }
 }

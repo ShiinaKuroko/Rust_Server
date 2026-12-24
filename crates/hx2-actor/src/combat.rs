@@ -397,6 +397,15 @@ pub struct DamageInput {
     /// 所以服务端必须真的把它算进伤害 —— 显示即计算。上限 0.95 只是防止
     /// 数据填错导致 100% 免疫，不是设计上的软上限。
     pub damage_reduce: f64,
+    /// 忽略目标防御百分比（0..=100，来自技能 `Base_IgnoreDefend`，如惊天一击 50%）。
+    pub ignore_defend_percent: f64,
+    /// 必定命中不判闪避（来自技能 `Base_NotJudgeHedge = 1`）。
+    pub cannot_dodge: bool,
+}
+
+fn effective_defense(defender_defense: f64, ignore_defend_percent: f64) -> f64 {
+    let ignore = (ignore_defend_percent / 100.0).clamp(0.0, 1.0);
+    (defender_defense * (1.0 - ignore)).max(0.0)
 }
 
 /// V1 伤害期望值（暴击按概率折算，不掷骰）。
@@ -407,7 +416,8 @@ pub struct DamageInput {
 /// 伤害 = base × (1 − dr) × (1 − 等级压制减伤) × (1 − 受伤降低) × (1 + 暴击率 × (暴击倍率 − 1))
 pub fn damage_v1(input: &DamageInput) -> f64 {  // ```
     let base = (input.skill_damage + input.attack) * input.skill_coeff_percent / 100.0;
-    let dr = defense_reduction(input.defender_defense, input.defender_level);
+    let eff_def = effective_defense(input.defender_defense, input.ignore_defend_percent);
+    let dr = defense_reduction(eff_def, input.defender_level);
     let suppressed = level_suppress_damage(input.attacker_level, input.defender_level);
     let reduce = input.damage_reduce.clamp(0.0, 0.95);
     let crit_factor =
@@ -415,15 +425,59 @@ pub fn damage_v1(input: &DamageInput) -> f64 {  // ```
     (base * (1.0 - dr) * (1.0 - suppressed) * (1.0 - reduce) * crit_factor).max(1.0)
 }
 
+/// V1 伤害掷骰结果：显式区分闪避与暴击，避免闪避 0 伤被上层夹成 1。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRollOutcome {
+    pub damage: u32,
+    pub is_crit: bool,
+    pub is_dodge: bool,
+}
+
+/// V1 伤害掷骰详细版：闪避、暴击各掷一次，返回精确结果标记。
+pub fn damage_v1_roll_detailed(
+    input: &DamageInput,
+    roll: &mut impl FnMut(u32) -> u32,
+) -> DamageRollOutcome {
+    if !input.cannot_dodge {
+        let dodge = (0.05 + level_dodge_bonus(input.attacker_level, input.defender_level)).min(0.35);
+        if f64::from(roll(PER_BASE as u32)) < dodge * f64::from(PER_BASE) {
+            return DamageRollOutcome {
+                damage: 0,
+                is_crit: false,
+                is_dodge: true,
+            };
+        }
+    }
+    let base = (input.skill_damage + input.attack) * input.skill_coeff_percent / 100.0;
+    let eff_def = effective_defense(input.defender_defense, input.ignore_defend_percent);
+    let dr = defense_reduction(eff_def, input.defender_level);
+    let suppressed = level_suppress_damage(input.attacker_level, input.defender_level);
+    let reduce = input.damage_reduce.clamp(0.0, 0.95);
+    let mut damage = base * (1.0 - dr) * (1.0 - suppressed) * (1.0 - reduce);
+    let is_crit =
+        f64::from(roll(PER_BASE as u32)) < input.crit_rate.clamp(0.0, 1.0) * f64::from(PER_BASE);
+    if is_crit {
+        damage *= input.crit_multiplier;
+    }
+    DamageRollOutcome {
+        damage: damage.round().max(1.0) as u32,
+        is_crit,
+        is_dodge: false,
+    }
+}
+
 /// V1 伤害掷骰版：闪避、暴击都真的掷一次。
 ///
 pub fn damage_v1_roll(input: &DamageInput, roll: &mut impl FnMut(u32) -> u32) -> f64 {  // `roll` 返回 `[0, 1000)` 的整数，由调用方决定随机源（生产用真随机器，测试传闭包）。
-    let dodge = (0.05 + level_dodge_bonus(input.attacker_level, input.defender_level)).min(0.35);
-    if f64::from(roll(PER_BASE as u32)) < dodge * f64::from(PER_BASE) {
-        return 0.0;
+    if !input.cannot_dodge {
+        let dodge = (0.05 + level_dodge_bonus(input.attacker_level, input.defender_level)).min(0.35);
+        if f64::from(roll(PER_BASE as u32)) < dodge * f64::from(PER_BASE) {
+            return 0.0;
+        }
     }
     let base = (input.skill_damage + input.attack) * input.skill_coeff_percent / 100.0;
-    let dr = defense_reduction(input.defender_defense, input.defender_level);
+    let eff_def = effective_defense(input.defender_defense, input.ignore_defend_percent);
+    let dr = defense_reduction(eff_def, input.defender_level);
     let suppressed = level_suppress_damage(input.attacker_level, input.defender_level);
     let reduce = input.damage_reduce.clamp(0.0, 0.95);
     let mut damage = base * (1.0 - dr) * (1.0 - suppressed) * (1.0 - reduce);
@@ -526,6 +580,7 @@ mod v1_tests {
             crit_rate: 0.0,
             crit_multiplier: 2.0,
             damage_reduce: 0.0,
+            ..DamageInput::default()
         };
         // base = 1000, dr = 1000/2520
         let expect = 1_000.0 * (1.0 - 1_000.0 / 2_520.0);
@@ -544,6 +599,7 @@ mod v1_tests {
             crit_rate: 0.0,
             crit_multiplier: 2.0,
             damage_reduce: 0.0,
+            ..DamageInput::default()
         };
         let mut reduced = base;
         reduced.damage_reduce = 0.01; // 精炼 +7 防具的「受到伤害 -1%」
@@ -567,6 +623,7 @@ mod v1_tests {
             crit_rate: 0.5,
             crit_multiplier: 2.0,
             damage_reduce: 0.0,
+            ..DamageInput::default()
         };
         let no_crit = damage_v1(&input);
         input.crit_rate = 0.0;
@@ -586,6 +643,7 @@ mod v1_tests {
             crit_rate: 0.0,
             crit_multiplier: 2.0,
             damage_reduce: 0.0,
+            ..DamageInput::default()
         };
         assert!((damage_v1(&input) - 1_500.0).abs() < 1e-9);
     }
@@ -602,6 +660,7 @@ mod v1_tests {
             crit_rate: 1.0,
             crit_multiplier: 2.0,
             damage_reduce: 0.0,
+            ..DamageInput::default()
         };
         // 第一次 999 不闪避（闪避 5%），第二次 0 必暴击
         let mut seq = [999u32, 0u32].into_iter();
@@ -612,5 +671,63 @@ mod v1_tests {
         // 第一次 0 直接闪避
         let mut always_dodge = |_: u32| 0;
         assert_eq!(damage_v1_roll(&input, &mut always_dodge), 0.0);
+    }
+
+    #[test]
+    fn 掷骰详细版区分闪避普通和暴击() {
+        let input = DamageInput {
+            skill_damage: 0.0,
+            attack: 1_000.0,
+            skill_coeff_percent: 100.0,
+            defender_defense: 0.0,
+            defender_level: 60,
+            attacker_level: 60,
+            crit_rate: 0.5,
+            crit_multiplier: 2.0,
+            damage_reduce: 0.0,
+            ..DamageInput::default()
+        };
+        // 闪避
+        let mut dodge_roll = |_: u32| 0;
+        assert_eq!(
+            damage_v1_roll_detailed(&input, &mut dodge_roll),
+            DamageRollOutcome { damage: 0, is_crit: false, is_dodge: true }
+        );
+        // 普通命中
+        let mut normal_seq = [999u32, 999u32].into_iter();
+        let mut normal_roll = |_: u32| normal_seq.next().unwrap_or(999);
+        assert_eq!(
+            damage_v1_roll_detailed(&input, &mut normal_roll),
+            DamageRollOutcome { damage: 1_000, is_crit: false, is_dodge: false }
+        );
+        // 暴击命中
+        let mut crit_seq = [999u32, 0u32].into_iter();
+        let mut crit_roll = |_: u32| crit_seq.next().unwrap_or(999);
+        assert_eq!(
+            damage_v1_roll_detailed(&input, &mut crit_roll),
+            DamageRollOutcome { damage: 2_000, is_crit: true, is_dodge: false }
+        );
+    }
+
+    #[test]
+    fn 忽视防御与必中生效() {
+        let input = DamageInput {
+            attack: 1_000.0,
+            skill_coeff_percent: 100.0,
+            defender_defense: 2_000.0,
+            defender_level: 115,
+            attacker_level: 120,
+            crit_multiplier: 2.0,
+            ignore_defend_percent: 50.0,
+            cannot_dodge: true,
+            ..DamageInput::default()
+        };
+        // K = 800 + 12*115 = 2180; effective_def = 1000; dr = 1000/3180
+        let expect = 1_000.0 * (1.0 - 1_000.0 / 3_180.0);
+        assert!((damage_v1(&input) - expect).abs() < 1e-9);
+        let mut always_zero = |_: u32| 0;
+        let outcome = damage_v1_roll_detailed(&input, &mut always_zero);
+        assert!(!outcome.is_dodge, "必中技能即使掷出 0 也不闪避");
+        assert_eq!(outcome.damage, expect.round() as u32);
     }
 }

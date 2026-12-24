@@ -24,6 +24,10 @@ pub struct ActorRuntime {
     instant_hp_ready_at_ms: u64,
     /// 同上，瞬回蓝药那一条（红蓝各算一套）。
     instant_mp_ready_at_ms: u64,
+    /// 当前读条/蓄气序列号，用于移动或重新施法时使旧定时任务失效。
+    prep_seq: u64,
+    /// 是否正在蓄气等待 `0x1008`。
+    preparing: bool,
 }
 
 impl ActorRuntime {
@@ -39,6 +43,25 @@ impl ActorRuntime {
             cooldowns: HashMap::new(),
             instant_hp_ready_at_ms: 0,
             instant_mp_ready_at_ms: 0,
+            prep_seq: 0,
+            preparing: false,
+        }
+    }
+
+    /// 进图：保留存档当前血蓝，同时记录真实面板上限（避免上限成长后被旧存档钳死）。
+    pub fn with_current(hp: i32, hp_max: i32, mp: i32, mp_max: i32) -> Self {
+        let hp_max = hp_max.max(1);
+        let mp_max = mp_max.max(0);
+        Self {
+            hp: hp.clamp(0, hp_max),
+            mp: mp.clamp(0, mp_max),
+            hp_max,
+            mp_max,
+            cooldowns: HashMap::new(),
+            instant_hp_ready_at_ms: 0,
+            instant_mp_ready_at_ms: 0,
+            prep_seq: 0,
+            preparing: false,
         }
     }
 
@@ -57,12 +80,33 @@ impl ActorRuntime {
     }
 
     /// 法力够不够付这一次施法。
-    ///
-    /// 目前施法校验在 `world/combat.rs` 里直接比 mp；等技能域接管冷却与消耗，
-    /// 这两条（`has_mana` / `pay_mana`）就是它的原子接口。
-    #[allow(dead_code)]
     pub fn has_mana(&self, cost: i32) -> bool {
         cost <= 0 || self.mp >= cost
+    }
+
+    /// 开始一次读条/蓄气，返回唯一序列号。
+    pub fn begin_prepare(&mut self) -> u64 {
+        self.prep_seq = self.prep_seq.wrapping_add(1);
+        self.preparing = true;
+        self.prep_seq
+    }
+
+    /// 取消当前读条/蓄气（移动、释放或重新起手时调用）。
+    pub fn cancel_prepare(&mut self) {
+        if self.preparing {
+            self.prep_seq = self.prep_seq.wrapping_add(1);
+            self.preparing = false;
+        }
+    }
+
+    /// 完成指定序列号的读条；已被取消或被新读条覆盖时返回 false。
+    pub fn finish_prepare(&mut self, seq: u64) -> bool {
+        if self.preparing && self.prep_seq == seq {
+            self.preparing = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// 扣法力；不够返回 false 且不扣。
@@ -292,5 +336,28 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(a.next_u32(), b.next_u32());
         }
+    }
+
+    #[test]
+    fn 保留存档当前值但不压低面板上限() {
+        let runtime = ActorRuntime::with_current(32_149, 32_149, 1_069, 4_488);
+        assert_eq!(runtime.mp, 1_069);
+        assert_eq!(runtime.mp_max, 4_488);
+        assert_eq!(runtime.hp, 32_149);
+        assert_eq!(runtime.hp_max, 32_149);
+    }
+
+    #[test]
+    fn 读条序列号支持取消与防旧包覆盖() {
+        let mut runtime = ActorRuntime::new(100, 100);
+        let first = runtime.begin_prepare();
+        runtime.cancel_prepare();
+        assert!(!runtime.finish_prepare(first));
+
+        let second = runtime.begin_prepare();
+        let third = runtime.begin_prepare();
+        assert!(!runtime.finish_prepare(second));
+        assert!(runtime.finish_prepare(third));
+        assert!(!runtime.finish_prepare(third));
     }
 }

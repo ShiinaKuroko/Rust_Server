@@ -10,93 +10,59 @@ use std::io;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-/// 子类型 0 = HTML 正文。
-///
-/// 依据 `InteractClient!sub_1000EC00` 的 `switch`：0 → `sub_10013010(v4)`（CInteractWindow
-/// 的 HTML 渲染），1 → 任务窗口数据，2 → 任务窗口切页，5 → 技能学习窗口。
-pub const INTERACT_SUBTYPE_HTML: u16 = 0;
+pub use crate::session::domain::notice::interact::{
+    build_interact_html_packet, INTERACT_SUBTYPE_HTML, INTERACT_SUBTYPE_SKILL_LEARN,
+};
+pub(crate) use crate::session::domain::notice::interact::send_interact_html;
+pub use crate::session::domain::npc::NPC_TALK_RANGE;
 
-/// 子类型 6 = 设置 460 窗口标题（**服务端自定义扩展，原厂没有**）。
+/// 组一条 `(5,9,子类型 5) + GBK XML + \0` 的原生技能学习面板开窗包。
 ///
-/// 格式：`[u16 6][u16 len][GBK 标题]`，紧跟在 `[u16 5][u16 9]` 之后。
-/// 客户端 `InteractClient.dll` 的 `(5,9)` 入口 `sub_1000EC00` 已被本地补丁
-/// 插入一段 shellcode：识别子类型 6 时取出标题，调
-/// `XGeneralMainWnd::SetWindowTextA`（窗口对象 vtable + 64）设置 460 窗口标题栏。
-///
-/// 补丁与还原见 `temp/InteractClient.orig.dll` / `temp/InteractClient.patched.dll`。
-/// 原厂没有这条子类型，所以只在打过补丁的客户端上生效；未打补丁时客户端会走
-/// switch 的 default 分支，静默忽略，不影响原厂行为。
-pub const INTERACT_SUBTYPE_TITLE: u16 = 6;
-
-/// 能和 NPC 对话的最大格距（切比雪夫距离，即 max(|dx|,|dy|)）。
-///
-/// 伪服 `authorize_npc_meet` 用的是 16 格，那是 `hx2_protocol_probe.py:2721` 抓包
-/// 调出来的口径；但 16 格等于半个屏幕，2026-11-27 用户实测「从屏幕左下角都能和
-/// 右上角的 NPC 对话」。
-///
-/// 用户要求**统一 4 格，不按 NPC 的 eyeshot 分档**（m18190 第 3 条），所以这里
-/// 是固定值。`monster.cse` 的 eyeshot 列照常解析进 `MonsterTemplate`，留给以后
-/// 怪物 AI 的索敌范围用，交互这里不用它。
-pub const NPC_TALK_RANGE: i32 = 4;
-
-
-/// 组一条 `(5,9,子类型 0) + HTML` 的交互窗口包。
-///
-/// 排布是 `[u16 root=5][u16 main=9][u16 子类型]` 直接接正文，**没有 uid 前缀**：
-/// 客户端接收器 `sub_1000EC00(__int16 *a1, unsigned int n2)` 第一句就是
-/// `v3 = *a1; v4 = a1 + 1; v5 = n2 - 2;`，把第一个 u16 当子类型、后面的当正文。
-pub fn build_interact_html_packet(html: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(6 + html.len());
+/// 依据 `InteractClient!sub_100186B0`：
+/// - 识别标签 `<name>`（标题）、`<taskid>`（导师标识）、`<type>`（0=职业技能，非0=工作技能）、
+///   `<d>技能ID,可学最高等级</d>`（至少 1 条，否则静默返回 0 不开窗）。
+pub fn build_skill_learn_packet(
+    npc_name: &str,
+    task_id: u32,
+    skill_type: u32,
+    skills: &[(i32, usize)],
+) -> Vec<u8> {
+    let mut xml = String::with_capacity(128 + skills.len() * 16);
+    xml.push_str("<root>");
+    xml.push_str(&format!("<name>{npc_name}</name>"));
+    xml.push_str(&format!("<taskid>{task_id}</taskid>"));
+    xml.push_str(&format!("<type>{skill_type}</type>"));
+    for &(skill_id, max_level) in skills {
+        if skill_id > 0 && max_level > 0 {
+            xml.push_str(&format!("<d>{skill_id},{max_level}</d>"));
+        }
+    }
+    xml.push_str("</root>");
+    let xml_gbk = encode_gbk(&xml);
+    let mut packet = Vec::with_capacity(6 + xml_gbk.len() + 1);
     packet.extend_from_slice(&CMD_ROOT_THING.to_le_bytes());
     packet.extend_from_slice(&THING_MAIN_INTERACT.to_le_bytes());
-    packet.extend_from_slice(&INTERACT_SUBTYPE_HTML.to_le_bytes());
-    packet.extend_from_slice(html);
-    packet
-}
-
-/// 组一条 `(5,9,子类型 6) + [u16 len] + GBK 标题 + \0` 的窗口标题包。
-///
-/// **末尾的 \0 是必须的**：客户端补丁把标题指针直接交给
-/// `XGeneralMainWnd::SetWindowTextA`，那是 C 字符串接口，按 \0 截断。
-/// 2026-12-12 首版漏了这个 \0，标题栏「骑乘灵兽」后面拖出一串乱码
-/// （读到了紧跟其后的正文包字节）。
-pub fn build_interact_title_packet(title_gbk: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(9 + title_gbk.len());
-    packet.extend_from_slice(&CMD_ROOT_THING.to_le_bytes());
-    packet.extend_from_slice(&THING_MAIN_INTERACT.to_le_bytes());
-    packet.extend_from_slice(&INTERACT_SUBTYPE_TITLE.to_le_bytes());
-    packet.extend_from_slice(&(title_gbk.len() as u16).to_le_bytes());
-    packet.extend_from_slice(title_gbk);
+    packet.extend_from_slice(&INTERACT_SUBTYPE_SKILL_LEARN.to_le_bytes());
+    packet.extend_from_slice(&xml_gbk);
     packet.push(0);
     packet
 }
 
-/// 把交互窗口推给某个连接，并可选设置窗口标题。
-///
-/// 客户端解析 HTML 失败是**静默**的（`sub_1000D620` 返回 0，trace 里一个字都不打），
-/// 所以这里把包长和正文首字节打出来，联调时靠日志二分。
-///
-/// `title` 为空串时不发标题包（保持原厂行为）；非空时**先发标题包再发正文**，
-/// 客户端两个包按序处理，标题栏先变、内容随后刷新。
-pub(crate) fn send_interact_html(
+/// 推原生技能学习面板（`CSkillLearnWnd`）给客户端。
+pub(crate) fn send_skill_learn_window(
     peer: &str,
-    title: &str,
-    html: &[u8],
+    npc_name: &str,
+    task_id: u32,
+    skill_type: u32,
+    skills: &[(i32, usize)],
     writer: &Sender<Vec<u8>>,
 ) -> io::Result<()> {
-    if !title.is_empty() {
-        let title_packet = build_interact_title_packet(&encode_gbk(title));
-        send_via(writer, &title_packet)?;
-        println!("[{peer}] 场景服 → (5,9,6) 窗口标题「{title}」");
-    }
-    let packet = build_interact_html_packet(html);
+    let packet = build_skill_learn_packet(npc_name, task_id, skill_type, skills);
     send_via(writer, &packet)?;
-    let head = html.first().copied().unwrap_or(0);
     println!(
-        "[{peer}] 场景服 → (5,9) 交互窗口 包长={} 正文={} 字节 首字节={:#04X}",
-        packet.len(),
-        html.len(),
-        head
+        "[{peer}] 场景服 → (5,9,5) 原生技能学习面板「{npc_name}」taskid={task_id} type={skill_type} 技能数={} 包长={}",
+        skills.len(),
+        packet.len()
     );
     Ok(())
 }
@@ -123,7 +89,7 @@ pub fn parse_client_reply(body: &[u8]) -> Option<ClientReply<'_>> {
 ///
 /// 交互窗口里点链接的人就是角色本人，所以面板上的 href 只写 `gm:add 1900 5`，
 /// 角色 id 由这里补进去 —— 不把角色名（可能是中文 GBK）写进 href。
-const VERBS_NEEDING_ACTOR: [&str; 15] = [
+const VERBS_NEEDING_ACTOR: [&str; 18] = [
     "add",
     "del",
     "drop",
@@ -137,6 +103,9 @@ const VERBS_NEEDING_ACTOR: [&str; 15] = [
     "shop",
     "depot",
     "money",
+    "exp",
+    "unlockskill",
+    "learnall",
     "speed",
     "gap",
 ];
@@ -481,7 +450,7 @@ mod tests {
     fn depot_level_defaults_to_one_and_clamps_to_max() {
         let database = hx2_db::Database::open_in_memory().expect("内存库");
         // 这张表平时由 AppState::new 建，单测不走那条路径，手动补一份。
-        hx2_db::session_tables::ensure_tables(database.connection());
+        hx2_db::session_tables::ensure_tables(database.connection()).expect("建表");
         assert_eq!(depot_level_from(&database, 15), 1, "没记录过就是 1 级");
         hx2_db::session_tables::save_depot_level(database.connection(), 15, 3).expect("写等级");
         assert_eq!(depot_level_from(&database, 15), 3);
@@ -510,5 +479,18 @@ mod tests {
         assert!(text.starts_with("<div "), "外层必须是 div，window 不递归子节点");
         // 中文必须真的变成 GBK 双字节，不能漏成 UTF-8 三字节。
         assert!(!html.windows(3).any(|w| w == [0xE6, 0x8E, 0xA7]));
+    }
+
+    #[test]
+    fn skill_learn_packet_uses_subtype_5_and_gbk_xml() {
+        let packet = build_skill_learn_packet("技能导师", 10153, 0, &[(101, 5), (102, 3)]);
+        assert_eq!(&packet[0..2], &5u16.to_le_bytes());
+        assert_eq!(&packet[2..4], &9u16.to_le_bytes());
+        assert_eq!(&packet[4..6], &5u16.to_le_bytes());
+        assert_eq!(packet.last().copied(), Some(0));
+        let (xml, _, _) = encoding_rs::GBK.decode(&packet[6..packet.len() - 1]);
+        assert!(xml.starts_with("<root><name>技能导师</name>"));
+        assert!(xml.contains("<taskid>10153</taskid><type>0</type>"));
+        assert!(xml.contains("<d>101,5</d><d>102,3</d></root>"));
     }
 }

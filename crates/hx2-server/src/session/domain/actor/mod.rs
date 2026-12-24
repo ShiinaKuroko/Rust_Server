@@ -5,6 +5,7 @@
 
 pub(crate) mod panel;
 pub(crate) mod runtime;
+pub(crate) mod starter;
 
 use std::io;
 use std::sync::mpsc::Sender;
@@ -12,19 +13,19 @@ use std::sync::Arc;
 
 use crate::session::AppState;
 
-use hx2_actor::sync::{encode_single_prop, SYNC_CTRL_TYPE_ACTOR};
-
 use crate::session::infra::send_via;
 
-/// 单属性同步（`root = 0x0F`，13 字节）。血蓝可能超过 65535，必须走单属性包。
+/// 单属性实时同步（`0x1035 ACTION_BRUSH_PROP`，26 字节）。
+///
+/// `WndMgr`（`0x10077500 -> 0x100758D0` / `0x10062EA0`）只监听内部事件 `4149`（`0x1035`）
+/// 来重绘左上角血蓝条、底部红蓝球和角色面板，不监听 `root 0x0F`。
 pub(crate) fn push_sync_prop(
     writer: &Sender<Vec<u8>>,
     actor_id: i32,
     prop_id: u8,
     value: i32,
 ) -> io::Result<()> {
-    let packet = encode_single_prop(SYNC_CTRL_TYPE_ACTOR, actor_id as u32, prop_id, value);
-    send_via(writer, &packet)
+    send_brush_prop(writer, actor_id, u32::from(prop_id), value.max(0) as u32)
 }
 
 /// 动作号：属性刷新（下行 THING 动作 0x1035）。
@@ -46,6 +47,26 @@ pub(crate) fn push_sync_prop(
 /// 不重算动画（2026-12-03 实测连发 40=8 / 40=4，客户端走动速度不变）。
 pub(crate) const ACTION_BRUSH_PROP: u16 = 0x1035;
 
+/// 编码「属性刷新」动作（`0x1035`，14B 头 + `[u32 1][u32 propId][u32 value]` = 26B）。
+///
+/// 玩家（移速/外观）与怪物（prop 7 = HP 血条重绘）共用同一个编码器。
+pub(crate) fn encode_brush_prop(entity_uid: i64, prop_id: u32, value: u32) -> Option<Vec<u8>> {
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&prop_id.to_le_bytes());
+    body.extend_from_slice(&value.to_le_bytes());
+    let mut packet = vec![0u8; hx2_proto::wire::THING_ACTION_HEAD_LEN + body.len()];
+    let len = hx2_proto::wire::encode_thing_action(
+        entity_uid,
+        ACTION_BRUSH_PROP,
+        &body,
+        &mut packet,
+    )
+    .ok()?;
+    packet.truncate(len);
+    Some(packet)
+}
+
 /// 下发「属性刷新」动作：`[u32 1][u32 propId][u32 value]`。
 ///
 /// 动作头的 uid 是**要刷新的那个实体**（玩家自己 = actor_id）。
@@ -55,19 +76,8 @@ pub(crate) fn send_brush_prop(
     prop_id: u32,
     value: u32,
 ) -> io::Result<()> {
-    let mut body = Vec::with_capacity(12);
-    body.extend_from_slice(&1u32.to_le_bytes());
-    body.extend_from_slice(&prop_id.to_le_bytes());
-    body.extend_from_slice(&value.to_le_bytes());
-    let mut packet = vec![0u8; hx2_proto::wire::THING_ACTION_HEAD_LEN + body.len()];
-    let len = hx2_proto::wire::encode_thing_action(
-        i64::from(actor_id),
-        ACTION_BRUSH_PROP,
-        &body,
-        &mut packet,
-    )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("{error:?}")))?;
-    packet.truncate(len);
+    let packet = encode_brush_prop(i64::from(actor_id), prop_id, value)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "0x1035 编码失败"))?;
     send_via(writer, &packet)
 }
 

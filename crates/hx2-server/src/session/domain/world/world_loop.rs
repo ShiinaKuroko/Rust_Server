@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 
 /// 一个定时器轮的长度（毫秒）。
@@ -75,6 +75,28 @@ pub(crate) enum DelayedAction {
     SendLogoutQuit { return_to_select: bool },
     /// 小退包发出后的兜底：客户端不认 (5,9) 也要把会话收掉，否则读线程永远卡在 read 上。
     ForceCloseLogout,
+    /// 读条蓄气完成，下发 `0x1008` 通知客户端进入正式释放。
+    SkillPrepareOver {
+        attacker: crate::session::ThingId,
+        seq: u64,
+        skill_id: u16,
+        level: u16,
+        target_uid: Option<u64>,
+        target_x: i16,
+        target_y: i16,
+        check_id: u16,
+    },
+    /// 技能命中延迟结算（按 `Base_TimeHit` 触发，让飘字和刀光命中帧对齐）。
+    SkillHit {
+        attacker: crate::session::ThingId,
+        skill_id: u16,
+        effective_level: u16,
+        target_uid: i64,
+        cast_x: i16,
+        cast_y: i16,
+    },
+    /// 怪物死亡倒地动画播完后清理实体并广播 `0x1002` 销毁包。
+    RemoveCorpse { target_uid: i64 },
 }
 
 pub(crate) struct WorldLoop {
@@ -106,8 +128,8 @@ impl WorldLoop {
     /// 不能带走整条世界循环——线程死了进程和端口还在，玩家看到的是
     /// 「连上了但什么都不动」，比直接崩掉更难查（审查 P1-2）。
     pub fn run(mut self, commands: Receiver<ClientCommand>) {
-        let started = Instant::now();
-        let mut next_tick_ms = TICK_INTERVAL_MS;
+        let mut next_tick_ms =
+            crate::session::domain::actor::runtime::now_ms() + TICK_INTERVAL_MS;
         loop {
             // 数据库锁一旦毒化，全 crate 那 20 处 `.lock().ok()` / `let Ok(..) else { return }`
             // 就全部静默失败：世界照跑、客户端照动，但下线不存盘、GM 接口失效，
@@ -120,7 +142,7 @@ impl WorldLoop {
                 std::process::abort();
             }
 
-            let now_ms = started.elapsed().as_millis() as u64;
+            let now_ms = crate::session::domain::actor::runtime::now_ms();
             // 睡到下一次 tick；期间有命令就会提前醒来。
             let wait_ms = next_tick_ms.saturating_sub(now_ms).max(1);
             let mut command = match commands.recv_timeout(Duration::from_millis(wait_ms)) {
@@ -131,7 +153,7 @@ impl WorldLoop {
 
             // 必须重取时钟：`recv_timeout` 可能睡掉几十毫秒，拿睡前的 now 算延时任务
             // 的到期时间会把 change-map 推到 MAC 之后 186~314ms（审查 P2-1）。
-            let now_ms = started.elapsed().as_millis() as u64;
+            let now_ms = crate::session::domain::actor::runtime::now_ms();
             // 命令处理与 tick 分两个 panic 域（审查 B1）：
             //   - 命令 panic 不能饿死 tick（否则怪物不动、在线位置永不存盘）；
             //   - tick panic 不能阻断节拍推进（否则 next_tick_ms 永不前进，
@@ -180,6 +202,19 @@ impl WorldLoop {
         let connection_id = delayed.connection_id;
         // action 会被 match 移走，到期时间要提前拷出来。
         let due_ms = delayed.due_ms;
+        // 清理尸体不依赖击杀者是否还在线，放在 session 查找之前。
+        if let DelayedAction::RemoveCorpse { target_uid } = delayed.action {
+            let broadcasts = self
+                .world_state
+                .world
+                .leave(crate::session::ThingId(target_uid))
+                .unwrap_or_default();
+            for broadcast in &broadcasts {
+                let ids: Vec<i64> = broadcast.recipients.iter().map(|id| id.0).collect();
+                self.state.registry.send_many(&ids, &broadcast.packet);
+            }
+            return;
+        }
         // 先把要用的东西拷出来：下面改 world_state / sessions 时不能再借这条会话。
         let (peer, writer, my_thing) = {
             let Some(session) = self.sessions.get(&connection_id) else {
@@ -227,6 +262,63 @@ impl WorldLoop {
                     leave_world(&*state, world_state, &session.peer, session.my_thing);
                     session.shutdown.store(true, Ordering::Relaxed);
                     session.close_socket();
+                }
+            }
+            DelayedAction::RemoveCorpse { .. } => unreachable!("RemoveCorpse 已在 session 查找前处理"),
+            DelayedAction::SkillPrepareOver {
+                attacker,
+                seq,
+                skill_id,
+                level,
+                target_uid,
+                target_x,
+                target_y,
+                check_id,
+            } => {
+                crate::session::domain::combat::finish_skill_prepare(
+                    &mut self.world_state,
+                    &peer,
+                    attacker,
+                    seq,
+                    skill_id,
+                    level,
+                    target_uid,
+                    target_x,
+                    target_y,
+                    check_id,
+                    &writer,
+                );
+            }
+            DelayedAction::SkillHit {
+                attacker,
+                skill_id,
+                effective_level,
+                target_uid,
+                cast_x,
+                cast_y,
+            } => {
+                let Self {
+                    state,
+                    world_state,
+                    delayed,
+                    ..
+                } = self;
+                if let Err(error) = crate::session::domain::combat::resolve_skill_hit(
+                    state,
+                    world_state,
+                    delayed,
+                    connection_id,
+                    &peer,
+                    attacker,
+                    skill_id,
+                    effective_level,
+                    target_uid,
+                    cast_x,
+                    cast_y,
+                    due_ms,
+                    &writer,
+                ) {
+                    println!("[{peer}]   技能命中结算失败: {error}");
                 }
             }
             DelayedAction::SendLogoutQuit { return_to_select } => {

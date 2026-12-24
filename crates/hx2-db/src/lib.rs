@@ -12,10 +12,14 @@
 //! 也不会出现“DAO 结构体与协议结构体各改一半”的分叉。
 
 pub mod actor;
+pub mod chat;
 pub mod goods;
 pub mod session_tables;
 pub mod mount;
 pub mod mount_waypoint;
+pub mod shenmo;
+pub mod skill;
+pub mod task;
 pub mod user;
 
 use std::path::Path;
@@ -69,6 +73,7 @@ impl Database {
             "ride_skill_exp",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        session_tables::ensure_tables(&connection)?;
         Ok(Self { connection })
     }
 
@@ -225,8 +230,26 @@ mod tests {
             names.sort();
             assert_eq!(
                 names,
-                vec!["actor_mount_waypoints", "actor_mounts", "actors", "goods", "users"],
-                "建表脚本就是这五张表"
+                vec![
+                    "actor_chat_blacklist",
+                    "actor_chat_mute",
+                    "actor_depot_settings",
+                    "actor_mount_waypoints",
+                    "actor_mounts",
+                    "actor_move_mode",
+                    "actor_shenmo",
+                    "actor_skill_unlocks",
+                    "actor_skill_v2",
+                    "actor_skills",
+                    "actor_task_history",
+                    "actor_tasks",
+                    "actor_ui_settings",
+                    "actors",
+                    "chat_offline_inbox",
+                    "goods",
+                    "users",
+                ],
+                "建表脚本含 14 张主表 + 3 张会话表"
             );
         }
         clean(&path);

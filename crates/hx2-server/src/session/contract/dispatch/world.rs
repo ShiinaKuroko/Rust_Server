@@ -2,7 +2,7 @@
 
 use hx2_world::thing::ThingId;
 
-use crate::session::domain::world::combat::handle_client_skill;
+use crate::session::domain::combat::handle_client_skill;
 use crate::session::domain::world::movement::{handle_client_move, handle_move_mode, pk_mode_name, save_ui_settings};
 use crate::session::domain::world::scene::handle_scene_mac;
 use crate::session::domain::world::scene_enter::{enter_world, leave_world};
@@ -134,20 +134,24 @@ impl WorldLoop {
         let Some(session) = sessions.get_mut(&connection_id) else {
             return;
         };
-        if subtype == 5 {
-            // 只记录不落库：客户端的 PK 模式是纯本地的，构造函数每次
-            // 清零，且没有从服务端接收模式的路径，存了也送不回去。
+        if subtype == hx2_proto::action::PK_SUBCMD_SET_MODE {
             println!(
-                "[{}]   PK 模式 → {}（客户端本地状态，不落库）",
+                "[{}]   PK 模式 → {}（客户端本地切换，不落库）",
                 session.peer,
                 pk_mode_name(mode)
             );
-        } else if subtype == 3 || subtype == 4 {
-            // 子类型 3/4 是骑乘系统请求，不是 PK 查询（回显逻辑在 mount 域）。
+        } else if subtype == hx2_proto::action::PK_SUBCMD_REQ_CAMP_RELATIONS {
             let uid = session.my_thing.map(|id| id.0).unwrap_or(0);
             let peer = session.peer.clone();
             let writer = session.writer.clone();
-            if let Err(error) = crate::session::domain::mount::reply_ride_request(&peer, &writer, uid, subtype) {
+            if let Err(error) = crate::session::domain::world::scene_enter::send_camp_relations(&peer, &writer, uid) {
+                println!("[{peer}]   {error}");
+            }
+        } else if subtype == hx2_proto::action::PK_SUBCMD_REQ_MODE {
+            let uid = session.my_thing.map(|id| id.0).unwrap_or(0);
+            let peer = session.peer.clone();
+            let writer = session.writer.clone();
+            if let Err(error) = crate::session::domain::world::scene_enter::send_pk_mode_sync(&peer, &writer, uid, 0) {
                 println!("[{peer}]   {error}");
             }
         }
@@ -179,13 +183,15 @@ impl WorldLoop {
     }
 
     pub(super) fn cmd_skill_cast(&mut self, connection_id: u64, packet: Vec<u8>) {
-        let Self { state, world_state, sessions, delayed: _, .. } = self;
+        let Self { state, world_state, sessions, delayed, .. } = self;
         let Some(session) = sessions.get_mut(&connection_id) else {
             return;
         };
         if let Err(error) = handle_client_skill(
             state,
             world_state,
+            delayed,
+            connection_id,
             &session.peer,
             session.my_thing,
             &packet,
@@ -193,6 +199,42 @@ impl WorldLoop {
             &mut session.published,
         ) {
             println!("[{}]   施法处理失败: {error}", session.peer);
+        }
+    }
+
+    pub(super) fn cmd_chat(&mut self, connection_id: u64, body: Vec<u8>, now_ms: u64) {
+        let Self { state, world_state, sessions, .. } = self;
+        if let Err(error) = crate::session::domain::chat::handle_chat_packet(
+            state,
+            world_state,
+            sessions,
+            connection_id,
+            &body,
+            now_ms,
+        ) {
+            println!("[chat] 处理聊天包失败: {error}");
+        }
+    }
+
+    pub(super) fn cmd_skill_v2_study(&mut self, connection_id: u64, skill_v2_id: u16) {
+        let Self { state, world_state, sessions, .. } = self;
+        let Some(session) = sessions.get(&connection_id) else {
+            return;
+        };
+        let Some(actor_id) = session.my_actor_id else {
+            return;
+        };
+        let uid = session.my_thing.map(|t| t.0).unwrap_or(i64::from(actor_id));
+        if let Err(error) = crate::session::domain::shenmo::handle_skill_v2_study(
+            state,
+            world_state,
+            &session.peer,
+            actor_id as i32,
+            uid,
+            skill_v2_id,
+            &session.writer,
+        ) {
+            println!("[{}]   神魔天赋加点失败: {error}", session.peer);
         }
     }
 

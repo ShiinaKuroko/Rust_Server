@@ -39,9 +39,47 @@ pub const THING_ACTION_EVENT: u16 = 0x105B;
 /// SELECTACTOR=3, ADDSCROLL=4, REMOVESCROLL=5；二进制里没有 SELECTACTOR 这一项，
 /// 所以整体左移一位 —— 反汇编 sub_1005B2D0 调 OnEvent(199, 1, ...)（ADDSCROLL），
 /// sub_1005B310 调 OnEvent(199, 2, ...)（REMOVESCROLL）。
+pub const MISC_MSG_ADD_TASK_POINT: u32 = 0;    // CTaskPointMgr 添加大地图任务标点
+pub const MISC_MSG_REMOVE_TASK_POINT: u32 = 1; // CTaskPointMgr 删除大地图任务标点
 pub const MISC_MSG_ADD_SCROLL: u32 = 3;     // CDropScrollWnd::OnEvent 事件 1
 pub const MISC_MSG_REMOVE_SCROLL: u32 = 4;  // 事件 2，按 scrollID 删
 pub const MISC_MSG_CLEAR_SCROLL: u32 = 5;   // 事件 3，全清
+
+/// `tagLUATASKPOINT` 长度（88 字节小端，`WndMgr!sub_10078420` 实证）。
+pub const TASK_POINT_LEN: usize = 88;
+
+/// 编码一条 `0x105B` 大地图任务标点包（`CTaskPointMgr`）。
+///
+/// 布局：`[i32 msg_id][i32 point_id][i32 map_id][i32 x][i32 y][i32 icon_type][char desc[64]]`。
+/// `icon_type` 仅 14 个预加载值有效：`0..=3`, `10..=14`, `50..=54`。
+#[allow(clippy::too_many_arguments)]
+pub fn encode_task_point(
+    actor_uid: i64,
+    msg_id: u32,
+    point_id: i32,
+    map_id: i32,
+    x: i32,
+    y: i32,
+    icon_type: i32,
+    desc_gbk: &[u8],
+) -> Option<Vec<u8>> {
+    let mut body = Vec::with_capacity(TASK_POINT_LEN);
+    body.extend_from_slice(&msg_id.to_le_bytes());
+    body.extend_from_slice(&point_id.to_le_bytes());
+    body.extend_from_slice(&map_id.to_le_bytes());
+    body.extend_from_slice(&x.to_le_bytes());
+    body.extend_from_slice(&y.to_le_bytes());
+    body.extend_from_slice(&icon_type.to_le_bytes());
+    let mut desc = [0u8; 64];
+    let copy_len = desc_gbk.iter().position(|&b| b == 0).unwrap_or(desc_gbk.len()).min(63);
+    desc[..copy_len].copy_from_slice(&desc_gbk[..copy_len]);
+    body.extend_from_slice(&desc);
+    let mut packet = vec![0u8; crate::wire::THING_ACTION_HEAD_LEN + body.len()];
+    let len = crate::wire::encode_thing_action(actor_uid, THING_ACTION_EVENT, &body, &mut packet)
+        .ok()?;
+    packet.truncate(len);
+    Some(packet)
+}
 
 /// 读条进度条：payload 是 `tagLUASHOWPROCESSBAR`
 /// （`[i32 毫秒][i32 x][i32 y][char 描述[33]][i32 正向]`，毫秒 <= 0 表示收起）。
@@ -149,6 +187,18 @@ pub const UI_SETTINGS_LEN: usize = 80;
 pub const NAME_COLOR_OFFSET: usize = 0x4D;
 pub const NAME_COLOR_WHITE: u32 = 0x00FF_FFFF;
 
+/// 神魔修验三字段（`CHero::SetPropNum` 实证，减 16B 包头）。
+pub const SHENMO_SIDE_OFFSET: usize = 0x59;  // selector 1071 (0=未入道, 1=魔道, 2=神道)
+pub const SHENMO_LEVEL_OFFSET: usize = 0x5D; // selector 1072 (0..=100)
+pub const SHENMO_EXP_OFFSET: usize = 0x145;  // selector 1073 (325..329，占满 329B 末尾)
+
+/// 主角阵营（selector 5，`CHero::SetPropNum` 写 `this+113`，减 16 = `+0x61`）。
+///
+/// `camp.cse` 中 `0` 为怪物阵营（对怪物关系 `+100` 友好，画黄圈不可打），
+/// `1` 为华夏阵营（对怪物关系 `-100 < -50` 敌对，画红圈可攻击）。
+pub const CAMP_OFFSET: usize = 0x61;
+pub const HERO_CAMP_HUAXIA: u32 = 1;
+
 /// 身上金钱（selector **1003**）在数据区里的落点。
 ///
 /// 证据链（2026-11-23，全是客户端静态证据，没有一条来自伪服）：
@@ -234,7 +284,13 @@ pub struct HeroPrivateContext {
     /// 4 宠物快捷栏 / 5 战斗提示 / 6 拒绝组队 / 7 拒绝交易；
     /// `[71]` bit0 = 锁定开火；`[72..79]` = 自动复活参数。
     ///
-    pub ui_settings: [u8; UI_SETTINGS_LEN],  // 服务端不解析前 70 字节（快捷栏是客户端本地也存了一份的东西），原样回存回发。
+    pub ui_settings: [u8; UI_SETTINGS_LEN],
+    /// 神魔道向（selector 1071 @ `+0x59`：0 未入道 / 1 魔道 / 2 神道）。
+    pub shenmo_side: u32,
+    /// 神魔修验等级（selector 1072 @ `+0x5D`：0..=100）。
+    pub shenmo_level: u32,
+    /// 当前修验经验（selector 1073 @ `+0x145`）。
+    pub shenmo_exp: u32,
 }
 
 impl HeroPrivateContext {
@@ -283,6 +339,9 @@ impl HeroPrivateContext {
         write_u32(&mut body, base + 0x49, self.hair_style);
         // 名字颜色：不填就是黑字（COLORREF 0）。见 NAME_COLOR_OFFSET 的证据链。
         write_u32(&mut body, base + NAME_COLOR_OFFSET, NAME_COLOR_WHITE);
+        write_u32(&mut body, base + SHENMO_SIDE_OFFSET, self.shenmo_side);
+        write_u32(&mut body, base + SHENMO_LEVEL_OFFSET, self.shenmo_level);
+        write_u32(&mut body, base + CAMP_OFFSET, HERO_CAMP_HUAXIA);
         // 五维（力 / 体 / 智 / 精 / 敏）。顺序见 FIVE_ATTR_OFFSETS —— 敏捷的落点是 0x6D，
         // 这里以前写的是身上现金，面板第 5 格就把金币数当敏捷画了出来。
         for (index, offset) in FIVE_ATTR_OFFSETS.iter().enumerate() {
@@ -322,6 +381,7 @@ impl HeroPrivateContext {
         // 表现为「设置重登就丢」，所以必须把玩家上次上报的原样填回去。
         body[base + UI_SETTINGS_OFFSET..base + UI_SETTINGS_OFFSET + UI_SETTINGS_LEN]
             .copy_from_slice(&self.ui_settings);
+        write_u32(&mut body, base + SHENMO_EXP_OFFSET, self.shenmo_exp);
         body
     }
 }
@@ -367,6 +427,9 @@ mod tests {
             equip_container_id: EQUIPMENT_CONTAINER_ID,
             bag_container_id: INVENTORY_CONTAINER_ID,
             ui_settings: [0u8; UI_SETTINGS_LEN],
+            shenmo_side: 0,
+            shenmo_level: 0,
+            shenmo_exp: 0,
         }
     }
 
@@ -412,6 +475,8 @@ mod tests {
         assert_eq!(read_u32(&body, base + 0x49), 1);
         // 名字颜色不能是 0（0 = 黑字，玩家名会渲染成黑色）。
         assert_eq!(read_u32(&body, base + NAME_COLOR_OFFSET), NAME_COLOR_WHITE);
+        // 阵营必须是 1（华夏阵营），留 0 会落成怪物阵营导致所有怪变黄圈无法攻击。
+        assert_eq!(read_u32(&body, base + CAMP_OFFSET), HERO_CAMP_HUAXIA);
         // 1007 / 1008 语义未知，不许占位（历史上这里错填过容器 dwID）。
         assert_eq!(read_u32(&body, base + UNKNOWN_1007_OFFSET), 0);
         assert_eq!(read_u32(&body, base + UNKNOWN_1008_OFFSET), 0);
@@ -498,9 +563,35 @@ mod tests {
         );
         // 80 字节必须整段落在 329 字节数据区内。
         assert!(UI_SETTINGS_OFFSET + UI_SETTINGS_LEN <= PRIVATE_CONTEXT_LEN);
-        // 尾巴 4 字节仍是 0（0x145..0x149）。
-        assert_eq!(UI_SETTINGS_OFFSET + UI_SETTINGS_LEN, 325);
-        assert_eq!(body[base + 325..base + PRIVATE_CONTEXT_LEN], [0u8; 4]);
+        // 尾巴 4 字节为 selector 1073（修验经验，默认 0）。
+        assert_eq!(UI_SETTINGS_OFFSET + UI_SETTINGS_LEN, SHENMO_EXP_OFFSET);
+        assert_eq!(read_u32(&body, base + SHENMO_EXP_OFFSET), 0);
+    }
+
+    #[test]
+    fn shenmo_fields_and_task_point_match_client_layout() {
+        let mut context = sample();
+        context.shenmo_side = 2;
+        context.shenmo_level = 55;
+        context.shenmo_exp = 123_456;
+        let body = context.encode(1, 0);
+        let base = PRIVATE_CONTEXT_HEADER_LEN;
+        assert_eq!(read_u32(&body, base + SHENMO_SIDE_OFFSET), 2);
+        assert_eq!(read_u32(&body, base + SHENMO_LEVEL_OFFSET), 55);
+        assert_eq!(read_u32(&body, base + SHENMO_EXP_OFFSET), 123_456);
+
+        let pin = encode_task_point(42, MISC_MSG_ADD_TASK_POINT, 100100, 8, 174, 350, 10, b"NPC")
+            .expect("task point");
+        assert_eq!(pin.len(), 14 + TASK_POINT_LEN);
+        assert_eq!(read_u16(&pin, 12), THING_ACTION_EVENT);
+        assert_eq!(read_u32(&pin, 14), MISC_MSG_ADD_TASK_POINT);
+        assert_eq!(read_u32(&pin, 18), 100100);
+        assert_eq!(read_u32(&pin, 22), 8);
+        assert_eq!(read_u32(&pin, 26), 174);
+        assert_eq!(read_u32(&pin, 30), 350);
+        assert_eq!(read_u32(&pin, 34), 10);
+        assert_eq!(&pin[38..41], b"NPC");
+        assert_eq!(pin[41], 0);
     }
 
     #[test]

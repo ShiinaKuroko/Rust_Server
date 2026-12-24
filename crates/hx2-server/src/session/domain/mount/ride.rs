@@ -45,7 +45,7 @@ pub(crate) fn ride_up(
             actor_id as i32,
             crate::session::domain::notice::NOTICE_TYPE_FLOAT,
             &format!(
-                "当前无法进行召唤，坐骑饥饿度 {:02}/{MOUNT_HUNGER_MAX}",
+                "当前无法进行召唤，坐骑饥饿度 {}/{MOUNT_HUNGER_MAX}",
                 mount.hunger
             ),
         )?;
@@ -57,7 +57,7 @@ pub(crate) fn ride_up(
             actor_id as i32,
             crate::session::domain::notice::NOTICE_TYPE_FLOAT,
             &format!(
-                "当前无法进行召唤，坐骑饥饿度 {:02}/{MOUNT_HUNGER_MAX}",
+                "当前无法进行召唤，坐骑饥饿度 {}/{MOUNT_HUNGER_MAX}",
                 mount.hunger
             ),
         )?;
@@ -65,7 +65,11 @@ pub(crate) fn ride_up(
     }
 
     let (occupation, level) = character_occupation_level(state, actor_id)?;
-    let appearance_group = ride_group_for_character(occupation, level);
+    // 坐骑外观按灵珠类别区分：神灵珠（14031..=14050）用带装饰的高级外观组 9..12，
+    // 普通骑灵珠（14051..=14150）用基础外观组 1..4。
+    let occ_index = occupation.clamp(1, 4) - 1;
+    let is_god_orb = (14031..=14050).contains(&mount.orb_template);
+    let appearance_group = if is_god_orb { 9 + occ_index } else { 1 + occ_index };
     if !(1..=RIDE_GROUP_MAX).contains(&appearance_group) {
         return Err(io::Error::other(format!(
             "外观组 {appearance_group} 越界（客户端只认 1..{RIDE_GROUP_MAX}）"
@@ -80,6 +84,11 @@ pub(crate) fn ride_up(
     let length = wire::encode_ride_clear_action(uid, &mut packet)
         .map_err(|error| io::Error::other(format!("下骑包编码失败: {error:?}")))?;
     send_via(writer, &packet[..length])?;
+
+    // ①.5 客户端 CActorPart_Ride 构造时 part1_slot/part2_slot 均为 0，首次上骑前发
+    // 0x1060 会触发 ChangeModule(0, 0) 把 slot 0（头饰/头盔）清零。
+    // 在 0x1061/0x105F 挂坐骑之前重发一次 CLEAN_SHOW，立刻还原全套装备外观与染色。
+    crate::session::domain::item::send_clean_show(state, peer, actor_id as i32, uid, writer)?;
 
     // ② 0x1061 建表：下发当前角色该骑的这一条，current 写当前坐骑 ID。
     //
@@ -137,10 +146,19 @@ pub(crate) fn ride_up(
     list.retain(|existing| !is_ride_status(existing.group_id));
     list.push(mount_status);
     list.push(speed_status);
-    // 移速档位只改服务端实体，不往客户端发帧（见 RIDE_SPEED_LEVEL 的注释）。
+    // 同步服务端实体移速档并通过 0x1035 刷新客户端属性 40（移速等级），
+    // 只刷属性 40 不发 0x102C，避免顶掉坐骑模型的同时让客户端本地跑速与标记速度一致。
     let world_speed_level = world_speed_level_for_ride(speed_status_level);
     if let Err(error) = world_state.world.set_speed_level(thing_id, world_speed_level) {
         println!("[{peer}]   骑乘提速失败: {error:?}");
+    }
+    if let Err(error) = crate::session::domain::actor::send_brush_prop(
+        writer,
+        actor_id as i32,
+        40,
+        u32::from(world_speed_level),
+    ) {
+        println!("[{peer}]   下发骑乘移速等级(40={world_speed_level})失败: {error:?}");
     }
     println!(
         "[{peer}]   上骑：职业={occupation} 等级={level} 外观组={appearance_group} 状态档={speed_status_level}({}%) 实体移速档={world_speed_level}",
@@ -171,7 +189,7 @@ pub(crate) fn ride_up(
             actor_id as i32,
             crate::session::domain::notice::NOTICE_TYPE_FLOAT,
             &format!(
-                "骑灵饥饿度 {:02}/{MOUNT_HUNGER_MAX}，达到 {} 后无法召唤",
+                "骑灵饥饿度 {}/{MOUNT_HUNGER_MAX}，达到 {} 后无法召唤",
                 record.hunger, MOUNT_HUNGER_REFUSE_SUMMON
             ),
         )?;
@@ -181,7 +199,7 @@ pub(crate) fn ride_up(
             actor_id as i32,
             crate::session::domain::notice::NOTICE_TYPE_FLOAT,
             &format!(
-                "骑灵饥饿度 {:02}/{MOUNT_HUNGER_MAX}，当前无法召唤，需先喂食",
+                "骑灵饥饿度 {}/{MOUNT_HUNGER_MAX}，当前无法召唤，需先喂食",
                 record.hunger
             ),
         )?;

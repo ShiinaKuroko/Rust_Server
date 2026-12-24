@@ -44,6 +44,55 @@ pub(crate) fn map_name_of(state: &Arc<AppState>, map_id: i32) -> String {
     format!("地图 {map_id}")
 }
 
+/// 读取地图 `.map` 文件头前 16 字节算出 `y_off = (height + 31) / 32 - 1`（带内存缓存）。
+fn map_y_off(state: &Arc<AppState>, map_id: i32) -> Option<i32> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<i32, Option<i32>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&map_id) {
+            return *hit;
+        }
+    }
+    let map_file = state.config.map_infor.get(map_id)?.map_file.as_str();
+    let candidates = [
+        format!("hx2_local_Client/华夏Ⅱonline version.1/Data/Map/{map_file}"),
+        format!("hx2_local_Client/华夏Ⅱonline version.1 - depot/Data/Map/{map_file}"),
+    ];
+    let computed = candidates.iter().find_map(|path| {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut header = [0u8; 16];
+        std::io::Read::read_exact(&mut file, &mut header).ok()?;
+        let height = i32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        if height > 0 {
+            Some((height + 31) / 32 - 1)
+        } else {
+            None
+        }
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(map_id, computed);
+    }
+    computed
+}
+
+/// 将服务端内部格子坐标 `(tile_x, tile_y)` 换算为客户端右上角小地图显示坐标 `(display_x, display_y)`。
+/// 公式已由北郡一实测校验：`(126, 276) -> (14, 112)`（`y_off = 374`）。
+pub(crate) fn tile_to_display_coord(
+    state: &Arc<AppState>,
+    map_id: i32,
+    tile_x: i32,
+    tile_y: i32,
+) -> (i32, i32) {
+    let Some(y_off) = map_y_off(state, map_id) else {
+        return (tile_x, tile_y);
+    };
+    let display_x = (tile_x + tile_y - y_off) >> 1;
+    let display_y = (tile_x - tile_y + y_off) >> 1;
+    (display_x, display_y)
+}
+
 /// 把当前站的位置记到第一个空槽。
 ///
 /// 返回 (是否记下, 给玩家看的一句话)。槽满不覆盖 —— 覆盖会静默丢掉旧记录，
@@ -91,11 +140,12 @@ pub(crate) fn record_waypoint(
             .map_err(|error| io::Error::other(format!("写记录点失败: {error}")))?;
     }
     let (tile_x, tile_y) = (tile.x, tile.y);
+    let (show_x, show_y) = tile_to_display_coord(state, map_id, i32::from(tile_x), i32::from(tile_y));
     println!(
-        "[灵兽识途] actor {actor_id} 记录第 {} 槽：{map_name} ({tile_x}, {tile_y})",
+        "[灵兽识途] actor {actor_id} 记录第 {} 槽：{map_name} tile=({tile_x}, {tile_y}) show=({show_x}, {show_y})",
         free_slot + 1,
     );
-    Ok((true, format!("已记录：{map_name} ({tile_x}, {tile_y})")))
+    Ok((true, format!("已记录：{map_name} ({show_x}, {show_y})")))
 }
 
 /// 清掉一个槽。

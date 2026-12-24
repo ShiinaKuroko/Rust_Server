@@ -149,3 +149,90 @@ CREATE TABLE IF NOT EXISTS actor_mount_waypoints (
     y          INTEGER NOT NULL,
     PRIMARY KEY (actor_id, slot)
 );
+
+-- 角色已学技能（由技能导师学习或 GM 赋予，进图与升级时通过 0x1007 同步给客户端）。
+CREATE TABLE IF NOT EXISTS actor_skills (
+    actor_id   INTEGER NOT NULL REFERENCES actors(actor_id) ON DELETE CASCADE,
+    skill_id   INTEGER NOT NULL,
+    level      INTEGER NOT NULL DEFAULT 1,
+    use_count  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor_id, skill_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_actor_skills_actor ON actor_skills(actor_id);
+
+-- 角色已通过技能卷轴解锁学习的终极技能（100 级技能 91..=98）。
+CREATE TABLE IF NOT EXISTS actor_skill_unlocks (
+    actor_id  INTEGER NOT NULL REFERENCES actors(actor_id) ON DELETE CASCADE,
+    skill_id  INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, skill_id)
+);
+
+-- 离线私聊留言箱。
+CREATE TABLE IF NOT EXISTS chat_offline_inbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    receiver_id INTEGER NOT NULL,
+    sender_id   INTEGER NOT NULL,
+    sender_name TEXT    NOT NULL,
+    chat_type   INTEGER NOT NULL DEFAULT 2,
+    message     TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_inbox_receiver ON chat_offline_inbox(receiver_id, id);
+
+-- 角色禁言状态。
+CREATE TABLE IF NOT EXISTS actor_chat_mute (
+    actor_id   INTEGER PRIMARY KEY REFERENCES actors(actor_id) ON DELETE CASCADE,
+    mute_until INTEGER NOT NULL DEFAULT 0,
+    reason     TEXT    NOT NULL DEFAULT ''
+);
+
+-- 角色聊天黑名单。
+CREATE TABLE IF NOT EXISTS actor_chat_blacklist (
+    actor_id     INTEGER NOT NULL REFERENCES actors(actor_id) ON DELETE CASCADE,
+    blocked_name TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, blocked_name)
+);
+
+-- 角色神魔修验主表。
+CREATE TABLE IF NOT EXISTS actor_shenmo (
+    actor_id          INTEGER PRIMARY KEY REFERENCES actors(actor_id) ON DELETE CASCADE,
+    side              INTEGER NOT NULL DEFAULT 0,
+    train_level       INTEGER NOT NULL DEFAULT 0,
+    train_exp         INTEGER NOT NULL DEFAULT 0,
+    transform_until   INTEGER NOT NULL DEFAULT 0,
+    weekly_quota_secs INTEGER NOT NULL DEFAULT 0,
+    weekly_bonus_secs INTEGER NOT NULL DEFAULT 0,
+    weekly_reset_key  INTEGER NOT NULL DEFAULT 0
+);
+
+-- 角色神魔技能树（按 side 独立保留）。
+CREATE TABLE IF NOT EXISTS actor_skill_v2 (
+    actor_id INTEGER NOT NULL REFERENCES actors(actor_id) ON DELETE CASCADE,
+    side     INTEGER NOT NULL,
+    skill_id INTEGER NOT NULL,
+    level    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor_id, side, skill_id)
+);
+
+-- 角色进行中任务。
+CREATE TABLE IF NOT EXISTS actor_tasks (
+    actor_id    INTEGER NOT NULL REFERENCES actors(actor_id) ON DELETE CASCADE,
+    task_id     INTEGER NOT NULL,
+    progress    TEXT    NOT NULL DEFAULT '',
+    accepted_at INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_actor_tasks_actor ON actor_tasks(actor_id);
+
+-- 角色任务完成历史。
+CREATE TABLE IF NOT EXISTS actor_task_history (
+    actor_id          INTEGER NOT NULL REFERENCES actors(actor_id) ON DELETE CASCADE,
+    task_id           INTEGER NOT NULL,
+    completed_count   INTEGER NOT NULL DEFAULT 0,
+    last_completed_at INTEGER NOT NULL DEFAULT 0,
+    daily_key         INTEGER NOT NULL DEFAULT 0,
+    daily_count       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor_id, task_id)
+);

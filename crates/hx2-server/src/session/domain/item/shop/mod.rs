@@ -50,7 +50,7 @@ pub(crate) fn sell_goods_to_shop(
     };
     let dx = (tile.x as i32 - npc.tile.x as i32).abs();
     let dy = (tile.y as i32 - npc.tile.y as i32).abs();
-    let range = crate::session::contract::interact::NPC_TALK_RANGE;
+    let range = crate::session::domain::npc::NPC_TALK_RANGE;
     if dx * dx + dy * dy > range * range {
         println!("[{peer}]   右键出售 → 距离商店 {dx}x{dy} 超过 {range} 格，忽略");
         return Ok(false);

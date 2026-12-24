@@ -314,6 +314,8 @@ impl GmHandler for DebugHandler {
             "mp" => self.mp(&request),
             "money" => self.money(&request),
             "exp" => self.exp(&request),
+            "unlockskill" => self.unlockskill(&request),
+            "learnall" => self.learnall(&request),
             "reset" => self.reset(&request),
             "job" => self.job(&request),
             "sex" => self.sex(&request),

@@ -39,6 +39,11 @@ pub struct StatusLevel {
     /// 毫秒。`25` 是瞬补药的屏显时长（不是持续时间，瞬时效果靠一次性结算）；
     /// `-1` 表示永久（原厂 `StatusControl.cpp:1052-1053`）。
     pub time_ms: i32,
+    /// `TimeEx`：对怪物/PvE 的扩展时长（毫秒，0 表示沿用 `time_ms`）。
+    /// 如寒冰冻（27）对怪 24/30/36s、催魂摄魄（66）对怪 36/48/60s。
+    pub time_ex_ms: i32,
+    /// `EndStartID = group,level`：到期后自动衔接的下一个状态（如幻影无形 108 -> 109）。
+    pub end_start: Option<(i32, i32)>,
     /// 效果 ID 列表，去效果表查 `TypeID` 与 `Params`。
     pub effects: Vec<i32>,
     /// `Des` 文案，客户端 tooltip 用的同一句。
@@ -68,12 +73,13 @@ impl StatusGroup {
 
     /// 要不要发状态包让客户端画图标。
     ///
-    /// 原厂判据（`SrcServer/StatusServer/StatusManager.cpp:396-414`）：
-    /// `LightEffect > 0`，或 `PicID > 0 && (Time >= 3000 || Time == -1)`。
-    /// 所以持续回血（PicID 6087 / Light 44）要发，瞬补药（PicID 0 / Time 25）不发
-    /// —— 瞬补药只推血量，图标都不该出现。
+    /// - `LightEffect > 0`：有光效必须发；
+    /// - `PicID > 0 && (Time <= 0 || Time >= 1000)`：永久状态（`Time = 0` 如磐石形态、`Time = -1`）
+    ///   以及短控 debuff（`Time = 2000ms` 如疾风斩）都必须发；
+    /// - 瞬补药（`PicID = 0`、`Time = 25`、`LightEffect <= 0`）不发。
     pub fn should_send_to_client(&self, level: &StatusLevel) -> bool {
-        self.light_effect > 0 || (self.pic_id > 0 && (level.time_ms >= 3000 || level.time_ms == -1))
+        self.light_effect > 0
+            || (self.pic_id > 0 && (level.time_ms <= 0 || level.time_ms >= 1000))
     }
 }
 
@@ -127,11 +133,20 @@ fn collect(node: &ResObject, out: &mut HashMap<i32, StatusGroup>) {
             .iter()
             .enumerate()
             .filter(|(_, child)| child.prop("Time").is_some())
-            .map(|(index, child)| StatusLevel {
-                level: index as i32 + 1,
-                time_ms: child.prop_i32("Time").unwrap_or(0),
-                effects: child.prop_i32_list("Effect"),
-                description: child.prop("Des").unwrap_or("").trim().to_string(),
+            .map(|(index, child)| {
+                let end_start_list = child.prop_i32_list("EndStartID");
+                let end_start = match (end_start_list.first().copied(), end_start_list.get(1).copied()) {
+                    (Some(g), Some(lv)) if g > 0 && lv > 0 => Some((g, lv)),
+                    _ => None,
+                };
+                StatusLevel {
+                    level: index as i32 + 1,
+                    time_ms: child.prop_i32("Time").unwrap_or(0),
+                    time_ex_ms: child.prop_i32("TimeEx").unwrap_or(0),
+                    end_start,
+                    effects: child.prop_i32_list("Effect"),
+                    description: child.prop("Des").unwrap_or("").trim().to_string(),
+                }
             })
             .collect();
         levels.sort_by_key(|level| level.level);
@@ -240,6 +255,38 @@ Object 生命瞬间回复 = 5
 
         let (instant, level) = table.level_of(801, 1).expect("801 第 1 级");
         assert!(!instant.should_send_to_client(level), "PicID 0 且 Time 25，不发");
+
+        let permanent = StatusGroup {
+            id: 17,
+            name: "磐石形态".to_string(),
+            pic_id: 6016,
+            light_effect: -1,
+            levels: vec![StatusLevel {
+                level: 1,
+                time_ms: 0,
+                time_ex_ms: 0,
+                end_start: None,
+                effects: vec![20100],
+                description: String::new(),
+            }],
+        };
+        assert!(permanent.should_send_to_client(&permanent.levels[0]), "Time=0 永久形态要发");
+
+        let short_root = StatusGroup {
+            id: 7,
+            name: "疾风斩".to_string(),
+            pic_id: 6013,
+            light_effect: -1,
+            levels: vec![StatusLevel {
+                level: 1,
+                time_ms: 2000,
+                time_ex_ms: 0,
+                end_start: None,
+                effects: vec![10000],
+                description: String::new(),
+            }],
+        };
+        assert!(short_root.should_send_to_client(&short_root.levels[0]), "Time=2000 短控要发");
     }
 
     #[test]
@@ -255,5 +302,45 @@ Object 外层 = 1
 }"#;
         let root = res::parse(text).expect("样本应当能解析");
         assert!(StatusTable::from_res(&root).is_empty(), "子对象没有 Time，不算组");
+    }
+
+    #[test]
+    fn parses_time_ex_and_end_start() {
+        let text = r#"
+Object 隐身 = 715
+{
+	ID = 108
+	LightEffect = 354
+	PicID = 6081
+	Object 隐身1 = 716
+	{
+		Des = 隐藏行踪
+		Effect = 10800,10300,10608
+		EndStartID = 109,1
+		Time = 1000
+	}
+}
+Object 催魂摄魄 = 518
+{
+	ID = 66
+	LightEffect = 39
+	PicID = 6073
+	Object 催魂摄魄3 = 521
+	{
+		Des = 禁锢
+		Effect = 10000
+		Time = 10000
+		TimeEx = 60000
+	}
+}"#;
+        let root = res::parse(text).expect("样本应当能解析");
+        let table = StatusTable::from_res(&root);
+        let (_, stealth) = table.level_of(108, 1).expect("108#1");
+        assert_eq!(stealth.end_start, Some((109, 1)));
+        assert_eq!(stealth.time_ex_ms, 0);
+        let (_, imprison) = table.level_of(66, 1).expect("66#1");
+        assert_eq!(imprison.time_ms, 10000);
+        assert_eq!(imprison.time_ex_ms, 60000);
+        assert_eq!(imprison.end_start, None);
     }
 }

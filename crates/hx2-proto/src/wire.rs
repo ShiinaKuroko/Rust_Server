@@ -99,10 +99,21 @@ pub const CLIENT_MAX_PATH_POINTS: usize = 256;  // 一条移动路径最多多�
 /// 动作号：客户端施法/攻击请求（上行）。伪服 `hx2server/actor_combat.py` 的
 /// `SKILL_CAST_ACTION`，body 是 24 字节 `SUseSkillContext`。
 pub const ACTION_SKILL_CAST: u16 = 0x1008;
-/// 动作号：伤害反馈（下发）。外层动作头的 uid 是**被打的那一方**，
-/// body 是 20 字节 `<IIHIHI`：攻击者 uid_low / uid_high / 技能 ID / 0 / 0 / 伤害。
-pub const ACTION_DAMAGE: u16 = 0x1010;
-pub const ACTION_DIE: u16 = 0x1026;  // 动作号：实体死亡（下发）。14 字节动作头、context_size = 0。
+/// 动作号：伤害受击与飘字反馈（下发）。
+///
+/// 依据 `ThingClient.dll` PE 虚表 `off_10047040` 与 `sub_10017430` 实证：
+/// - `0x1010`（`0x100173E0`）是 0 字节停止攻击，不读伤害；
+/// - **`0x1012`**（`0x10017430`）才是严格 **20 字节**伤害受击包：
+///   `+0..8 attacker_uid` / `+8..10 skill_id` / `+10..14 0` / `+14..16 hit_flag` / `+16..20 damage`。
+/// 客户端把 `-damage` 传给 `BasicSys!0x1001D890` 飘血并触发受击动作。
+pub const ACTION_DAMAGE: u16 = 0x1012;
+/// `0x1012` 伤害包 `hit_flag`（`BasicSys!0x1001D890`）：0 普通 / 1 暴击 / 2 闪避 / 3 抵抗。
+pub const DAMAGE_FLAG_NORMAL: u16 = 0;
+pub const DAMAGE_FLAG_CRIT: u16 = 1;
+pub const DAMAGE_FLAG_DODGE: u16 = 2;
+pub const DAMAGE_FLAG_RESIST: u16 = 3;
+/// 动作号：实体死亡（下发）。依据 `ThingClient.dll` 虚表 `0x102D -> 0x10017650`。
+pub const ACTION_DIE: u16 = 0x102D;
 /// 动作号：切换移动模式（上下行同号）。
 ///
 /// 上行只有 6 字节（`[u16 root][u16 main][u16 0x102C]`，**没有 mode**）：客户端只表示
@@ -114,7 +125,9 @@ pub const ACTION_SYNC_PROP: u16 = 0x1030;
 pub const MOVE_MODE_RUN: u32 = 0;  // 移动模式：跑。
 pub const MOVE_MODE_WALK: u32 = 1;  // 移动模式：走。
 pub const MOVE_MODE_SIT: u32 = 2;  // 移动模式：坐。
-pub const SKILL_CONTEXT_LEN: usize = 24;  // `SUseSkillContext` 的自然对齐长度（`<HHIIhhH2xI` = 24 字节）。
+pub const SKILL_CONTEXT_LEN: usize = 24;  // 旧版/SkillClient 24 字节施法上下文长度。
+/// 客户端 version.1 实测上行 `0x1008/0x100A/0x100B/0x100C` 施法上下文长度（6 头 + 32 body = 38 字节）。
+pub const CLIENT_SKILL_CONTEXT_LEN: usize = 32;
 
 // ---------------------------------------------------------------- 骑乘（坐骑部件）
 //
@@ -181,49 +194,61 @@ pub fn encode_ride_clear_action(uid: i64, out: &mut [u8]) -> Result<usize, WireE
     encode_thing_action(uid, ACTION_RIDE_CLEAR, &[], out)
 }
 
-/// 客户端一次施法/攻击请求。
+/// 客户端一次施法/攻击请求（version.1 32 字节 `SUseSkillContext`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkillCast {
     pub skill_id: u16,
+    pub level: u16,
     pub target_uid: i64,
     pub x: i16,
     pub y: i16,
+    pub check_id: u16,
 }
 
-/// 解客户端上行施法包（`body` 从 action 之后开始，即 `packet[14..]`）。
+/// 解客户端上行施法包（`body` 从 action 之后开始，即 `packet[6..]`）。
 ///
-/// 布局来自伪服 `build_use_skill_context`：`<HHIIhhH2xI`
-/// （技能 ID / 1 / 目标 uid_low / 目标 uid_high / x / y / check_id / external）。
-pub fn decode_client_skill_cast(body: &[u8]) -> Result<SkillCast, WireError> {  // 目标 uid 全 0 表示「对地面放」，此时坐标才是落点。
-    if body.len() < SKILL_CONTEXT_LEN {
+/// version.1 实测布局（6 头 + 32 body = 38 字节，MSVC 对 `u64` 8 字节对齐）：
+/// - `+0..2`   `u16 skill_id`
+/// - `+2..4`   `u16 level`
+/// - `+4..8`   4 字节 ABI 对齐填充（未初始化栈垃圾，必须跳过）
+/// - `+8..16`  `u64 target_uid`（0 表示地面/无目标施法）
+/// - `+16..18` `i16 x`
+/// - `+18..20` `i16 y`
+/// - `+20..22` `u16 check_id`
+pub fn decode_client_skill_cast(body: &[u8]) -> Result<SkillCast, WireError> {
+    if body.len() < CLIENT_SKILL_CONTEXT_LEN {
         return Err(WireError::BufferTooSmall);
     }
     let skill_id = u16::from_le_bytes([body[0], body[1]]);
-    let target_low = u32::from_le_bytes(body[4..8].try_into().unwrap()) as i64;
-    let target_high = u32::from_le_bytes(body[8..12].try_into().unwrap()) as i64;
-    let x = i16::from_le_bytes([body[12], body[13]]);
-    let y = i16::from_le_bytes([body[14], body[15]]);
+    let level = u16::from_le_bytes([body[2], body[3]]);
+    let target_uid = i64::from_le_bytes(body[8..16].try_into().unwrap());
+    let x = i16::from_le_bytes([body[16], body[17]]);
+    let y = i16::from_le_bytes([body[18], body[19]]);
+    let check_id = u16::from_le_bytes([body[20], body[21]]);
     Ok(SkillCast {
         skill_id,
-        target_uid: (target_high << 32) | target_low,
+        level,
+        target_uid,
         x,
         y,
+        check_id,
     })
 }
 
-pub fn encode_damage_action(  // 组一个伤害反馈包：动作头 uid = **挨打的那一方**。
+/// 组一个 `0x1012` 伤害受击包（14 头 + 20 body = 34 字节；动作头 uid = **挨打的那一方**）。
+pub fn encode_damage_action(
     target_uid: i64,
     attacker_uid: i64,
     skill_id: u16,
+    hit_flag: u16,
     damage: i32,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
     let mut hit = [0u8; 20];
-    hit[0..4].copy_from_slice(&(attacker_uid as u32).to_le_bytes());
-    hit[4..8].copy_from_slice(&((attacker_uid >> 32) as u32).to_le_bytes());
+    hit[0..8].copy_from_slice(&(attacker_uid as u64).to_le_bytes());
     hit[8..10].copy_from_slice(&skill_id.to_le_bytes());
-    // +10..16 是两个保留字段，client 侧不解。
-    hit[16..20].copy_from_slice(&damage.to_le_bytes());
+    hit[14..16].copy_from_slice(&hit_flag.to_le_bytes());
+    hit[16..20].copy_from_slice(&damage.max(0).to_le_bytes());
     encode_thing_action(target_uid, ACTION_DAMAGE, &hit, out)
 }
 
@@ -675,5 +700,42 @@ mod tests {
         let body = &out[CRT_MOVE_HEAD_LEN..len];
         let points = parse_points(body).unwrap();
         assert_eq!(points, &path[..]);
+    }
+
+    #[test]
+    fn decodes_client_skill_cast_32_byte_with_msvc_padding() {
+        // 实测 0x100C 的 32B body：+4..8 是栈上未初始化垃圾，target_uid 在 +8..16。
+        let mut body = [0u8; CLIENT_SKILL_CONTEXT_LEN];
+        body[0..2].copy_from_slice(&1u16.to_le_bytes());
+        body[2..4].copy_from_slice(&12u16.to_le_bytes());
+        body[4..8].copy_from_slice(&[0x80, 0x4A, 0x00, 0x0C]); // 垃圾填充
+        body[8..16].copy_from_slice(&0x0201_0045u64.to_le_bytes());
+        body[16..18].copy_from_slice(&170i16.to_le_bytes());
+        body[18..20].copy_from_slice(&350i16.to_le_bytes());
+        body[20..22].copy_from_slice(&7u16.to_le_bytes());
+
+        let cast = decode_client_skill_cast(&body).expect("应当解出 32B 施法上下文");
+        assert_eq!(cast.skill_id, 1);
+        assert_eq!(cast.level, 12);
+        assert_eq!(cast.target_uid, 0x0201_0045);
+        assert_eq!((cast.x, cast.y), (170, 350));
+        assert_eq!(cast.check_id, 7);
+
+        assert_eq!(decode_client_skill_cast(&body[..24]), Err(WireError::BufferTooSmall));
+    }
+
+    #[test]
+    fn damage_action_is_34_bytes_with_action_1012_and_hit_flag() {
+        let mut out = [0u8; 64];
+        let len = encode_damage_action(0x0201_0045, 7, 1, DAMAGE_FLAG_CRIT, 420, &mut out).unwrap();
+        assert_eq!(len, THING_ACTION_HEAD_LEN + 20);
+        assert_eq!(len, 34);
+        assert_eq!(u16::from_le_bytes([out[12], out[13]]), ACTION_DAMAGE);
+        assert_eq!(ACTION_DAMAGE, 0x1012);
+        let body = &out[THING_ACTION_HEAD_LEN..len];
+        assert_eq!(u64::from_le_bytes(body[0..8].try_into().unwrap()), 7);
+        assert_eq!(u16::from_le_bytes([body[8], body[9]]), 1);
+        assert_eq!(u16::from_le_bytes([body[14], body[15]]), DAMAGE_FLAG_CRIT);
+        assert_eq!(i32::from_le_bytes(body[16..20].try_into().unwrap()), 420);
     }
 }

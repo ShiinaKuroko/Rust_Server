@@ -16,7 +16,7 @@
 
 use crate::five_attr::{FiveAttr, FiveAttrBonus, SHAPESHIFT_ATTACK_PER_DEXTERITY};
 use crate::level_curve::{level_base, JOB_PRIEST};
-use crate::shenmo::ShenmoBonus;
+use crate::shenmo::{ShenmoBonus, TrainPermanentBonus};
 use crate::status::StatusBonuses;
 
 /// 幻师幻化形态下物理防御基础值的倍率。
@@ -70,6 +70,8 @@ pub struct PanelInput {
     pub gear: GearBonus,
     /// 神魔加成（没变身传默认值）。
     pub shenmo: ShenmoBonus,
+    /// 神魔修验常驻成长（`5ec38845_train_add_prop.cse`，未变身也生效）。
+    pub train_permanent: TrainPermanentBonus,
     /// 幻师是否处于幻化形态（只对职业 3 有意义）。
     pub shapeshift: bool,
     /// 临时加减益（攻防药水的状态加成）。没喝药就是默认值。
@@ -84,6 +86,7 @@ impl Default for PanelInput {
             five: FiveAttr::default(),
             gear: GearBonus::default(),
             shenmo: ShenmoBonus::default(),
+            train_permanent: TrainPermanentBonus::default(),
             shapeshift: false,
             buff: StatusBonuses::default(),
         }
@@ -166,10 +169,17 @@ impl Panel {
     }
 }
 
-/// 按 V1 公式算一份面板。
-pub fn build_panel(input: &PanelInput) -> Panel {
+/// 按 V1 公式算一份面板（不含状态百分比倍率，供 `build_panel` 和 `build_panel_with_affix` 复用）。
+fn build_panel_core(input: &PanelInput) -> Panel {
     let base = level_base(input.job, input.level);
-    let five: FiveAttrBonus = input.five.derive();
+    let effective_five = FiveAttr {
+        strength: input.five.strength + input.train_permanent.five.strength,
+        constitution: input.five.constitution + input.train_permanent.five.constitution,
+        wisdom: input.five.wisdom + input.train_permanent.five.wisdom,
+        spirit: input.five.spirit + input.train_permanent.five.spirit,
+        dexterity: input.five.dexterity + input.train_permanent.five.dexterity,
+    };
+    let five: FiveAttrBonus = effective_five.derive();
     let shenmo = input.shenmo;
 
     let shapeshift = input.shapeshift && input.job == JOB_PRIEST;
@@ -179,20 +189,22 @@ pub fn build_panel(input: &PanelInput) -> Panel {
         base.physical_defense
     };
     let shapeshift_attack = if shapeshift {
-        f64::from(input.five.dexterity) * SHAPESHIFT_ATTACK_PER_DEXTERITY
+        f64::from(effective_five.dexterity) * SHAPESHIFT_ATTACK_PER_DEXTERITY
     } else {
         0.0
     };
 
-    // 临时加减益（攻防药水）加在「等级基础 + 五维」之后、乘算词条之前：
-    // 原版状态就是往基属性上加，百分比词条要能放大它。
+    // 临时加减益（攻防药水）加在「等级基础 + 五维」之后、乘算词条之前。
     let buff = input.buff;
     let attack_single = base.attack
         + five.close_a
         + shapeshift_attack
         + f64::from(shenmo.attack)
         + f64::from(buff.attack);
-    let magic_attack_single = base.magic_attack + five.magic_a + f64::from(buff.magic_attack);
+    let magic_attack_single = base.magic_attack
+        + five.magic_a
+        + f64::from(shenmo.magic_attack)
+        + f64::from(buff.magic_attack);
     let physical_defense_single = physical_defense_base
         + five.close_d
         + f64::from(shenmo.defense)
@@ -201,16 +213,19 @@ pub fn build_panel(input: &PanelInput) -> Panel {
         + five.magic_d
         + f64::from(shenmo.defense)
         + f64::from(buff.magic_defense);
-    // 面板上「法术防御」被拆成火 / 冰 / 电 / 暗四条显示，四条基础值相同，
-    // 差异只来自各自的元素词条（`build_panel_with_affix` 里加）。
     let magic_defense_pair = (
         magic_defense_single + input.gear.magic_defense.0,
         magic_defense_single + input.gear.magic_defense.1,
     );
 
     Panel {
-        hp_max: base.hp + five.hp_max + input.gear.hp + f64::from(shenmo.hp) + f64::from(buff.hp_max),
-        mp_max: base.mana + five.mp_max + input.gear.mp,
+        hp_max: base.hp
+            + five.hp_max
+            + f64::from(input.train_permanent.hp)
+            + input.gear.hp
+            + f64::from(shenmo.hp)
+            + f64::from(buff.hp_max),
+        mp_max: base.mana + five.mp_max + f64::from(input.train_permanent.mp) + input.gear.mp,
         attack: (attack_single + input.gear.attack.0, attack_single + input.gear.attack.1),
         magic_attack: (
             magic_attack_single + input.gear.magic_attack.0,
@@ -228,6 +243,48 @@ pub fn build_panel(input: &PanelInput) -> Panel {
         crit_rate: five.close_crit,
         magic_crit_rate: five.magic_crit,
     }
+}
+
+/// 将状态的百分比加减益（如磐石形态、雷霆之怒、真元、通用被动）应用到最终面板。
+fn apply_status_percent(panel: &mut Panel, buff: StatusBonuses) {
+    if buff.hp_max_pct != 0 {
+        let factor = (1.0 + f64::from(buff.hp_max_pct) / 100.0).max(0.05);
+        panel.hp_max *= factor;
+    }
+    if buff.attack_pct != 0 {
+        let factor = (1.0 + f64::from(buff.attack_pct) / 100.0).max(0.05);
+        panel.attack = (panel.attack.0 * factor, panel.attack.1 * factor);
+    }
+    if buff.magic_attack_pct != 0 {
+        let factor = (1.0 + f64::from(buff.magic_attack_pct) / 100.0).max(0.05);
+        panel.magic_attack = (
+            panel.magic_attack.0 * factor,
+            panel.magic_attack.1 * factor,
+        );
+    }
+    if buff.physical_defense_pct != 0 {
+        let factor = (1.0 + f64::from(buff.physical_defense_pct) / 100.0).max(0.05);
+        panel.physical_defense = (
+            panel.physical_defense.0 * factor,
+            panel.physical_defense.1 * factor,
+        );
+    }
+    if buff.magic_defense_pct != 0 {
+        let factor = (1.0 + f64::from(buff.magic_defense_pct) / 100.0).max(0.05);
+        panel.magic_defense = (panel.magic_defense.0 * factor, panel.magic_defense.1 * factor);
+        panel.fire_defense = (panel.fire_defense.0 * factor, panel.fire_defense.1 * factor);
+        panel.ice_defense = (panel.ice_defense.0 * factor, panel.ice_defense.1 * factor);
+        panel.lightning_defense =
+            (panel.lightning_defense.0 * factor, panel.lightning_defense.1 * factor);
+        panel.dark_defense = (panel.dark_defense.0 * factor, panel.dark_defense.1 * factor);
+    }
+}
+
+/// 按 V1 公式算一份面板。
+pub fn build_panel(input: &PanelInput) -> Panel {
+    let mut panel = build_panel_core(input);
+    apply_status_percent(&mut panel, input.buff);
+    panel
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +320,7 @@ pub fn build_panel_with_affix(input: &PanelInput, affix: &crate::affix::AffixSum
     gear.add(&affix.additive_gear());
 
     let merged = PanelInput { five, gear, ..*input };
-    let mut panel = build_panel(&merged);
+    let mut panel = build_panel_core(&merged);
 
     // 2.5 元素防御词条（火 / 冰 / 电 / 暗）只加自己那一系，其余三系不受影响
     let elemental = affix.elemental_defense();
@@ -313,6 +370,9 @@ pub fn build_panel_with_affix(input: &PanelInput, affix: &crate::affix::AffixSum
             (panel.lightning_defense.0 * factor, panel.lightning_defense.1 * factor);
         panel.dark_defense = (panel.dark_defense.0 * factor, panel.dark_defense.1 * factor);
     }
+
+    // 4. 状态百分比加减益（如磐石形态），只应用一次。
+    apply_status_percent(&mut panel, input.buff);
 
     panel
 }
@@ -378,14 +438,14 @@ mod tests {
     }
 
     #[test]
-    fn 神魔加成只进生命攻击物防法防() {
+    fn 神魔加成进生命双攻物防法防() {
         let plain = build_panel(&input(JOB_WARRIOR, 60));
         let mut with = input(JOB_WARRIOR, 60);
         with.shenmo = crate::shenmo::shenmo_bonus(50);
         let buffed = build_panel(&with);
         assert!((buffed.hp_max - plain.hp_max - 1_300.0).abs() < 1e-9);
         assert!((buffed.attack.0 - plain.attack.0 - 72.0).abs() < 1e-9);
-        assert!(buffed.magic_attack.0 - plain.magic_attack.0 < 1e-9);
+        assert!((buffed.magic_attack.0 - plain.magic_attack.0 - 72.0).abs() < 1e-9);
         assert!(buffed.mp_max - plain.mp_max < 1e-9);
     }
 
@@ -433,5 +493,66 @@ mod tests {
         assert_eq!(with.ice_defense, base.ice_defense);
         assert_eq!(with.lightning_defense, base.lightning_defense);
         assert_eq!(with.dark_defense, base.dark_defense);
+    }
+
+    #[test]
+    fn 状态百分比加成缩放物攻与双防() {
+        let plain = input(JOB_WARRIOR, 120);
+        let base = build_panel(&plain);
+        let mut with_pct = plain;
+        with_pct.buff = StatusBonuses {
+            attack_pct: -10,
+            physical_defense_pct: 20,
+            magic_defense_pct: 20,
+            ..StatusBonuses::default()
+        };
+        let buffed = build_panel(&with_pct);
+        assert!((buffed.attack.0 - base.attack.0 * 0.9).abs() < 1e-6);
+        assert!((buffed.physical_defense.0 - base.physical_defense.0 * 1.2).abs() < 1e-6);
+        assert!((buffed.magic_defense.0 - base.magic_defense.0 * 1.2).abs() < 1e-6);
+        assert!((buffed.fire_defense.0 - base.fire_defense.0 * 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 状态百分比加成缩放法攻与生命上限含词条() {
+        use crate::affix::{AffixKind, AffixSum};
+        let mut with_pct = input(JOB_MAGE, 120);
+        let mut affix = AffixSum::new();
+        affix.add(AffixKind::Hp, 2_000.0);
+        affix.add(AffixKind::MagicMaxAttack, 500.0);
+        let base = build_panel_with_affix(&with_pct, &affix);
+        with_pct.buff = StatusBonuses {
+            magic_attack_pct: 40,
+            hp_max_pct: 25,
+            ..StatusBonuses::default()
+        };
+        let buffed = build_panel_with_affix(&with_pct, &affix);
+        assert!((buffed.hp_max - base.hp_max * 1.25).abs() < 1e-6);
+        assert!((buffed.magic_attack.0 - base.magic_attack.0 * 1.4).abs() < 1e-6);
+        assert!((buffed.magic_attack.1 - base.magic_attack.1 * 1.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 神魔变身双攻同加且常驻修验五维与血蓝生效() {
+        let plain = input(JOB_WARRIOR, 120);
+        let base = build_panel(&plain);
+        let mut with_shenmo = plain;
+        with_shenmo.shenmo = crate::shenmo::shenmo_bonus(20);
+        with_shenmo.train_permanent = TrainPermanentBonus {
+            five: FiveAttr {
+                strength: 10,
+                constitution: 20,
+                wisdom: 10,
+                spirit: 5,
+                dexterity: 10,
+            },
+            hp: 1_000,
+            mp: 500,
+        };
+        let boosted = build_panel(&with_shenmo);
+        assert!((boosted.attack.0 - base.attack.0 - 67.0 - 5.0).abs() < 1e-6);
+        assert!((boosted.magic_attack.0 - base.magic_attack.0 - 66.0 - 5.0).abs() < 1e-6);
+        assert!((boosted.hp_max - base.hp_max - 1_000.0 - 1_000.0 - 220.0).abs() < 1e-6);
+        assert!((boosted.mp_max - base.mp_max - 500.0 - 60.0).abs() < 1e-6);
     }
 }

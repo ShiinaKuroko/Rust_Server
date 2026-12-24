@@ -2,7 +2,7 @@
 name = "hx2-server"
 version = "0.1.0"
 edition = "2021"
-description = "HX2 服务端进程：登录/选角服 + 场景服（零第三方依赖）"
+description = "HX2 服务端进程：登录/选角服 + 场景服"
 
 [[bin]]
 name = "hx2-server"

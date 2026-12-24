@@ -6,7 +6,7 @@
 //! 基础(lv) = 基础(1) + (基础(120) - 基础(1)) * (lv - 1) / 119
 //! ```
 //!
-//! 法术值基础恒定不涨（战 181 / 法 229 / 幻 181 / 暗 169），所以不在这条曲线里。
+//! 法术值基础随等级线性插值（1 级保持官方四点 181/229/181/169；120 级 3600/9800/7800/7200）。
 //! 战士法术攻击的等级基础恒为 0，那 2.5 点是初始 5 点智力换来的，算在五维贡献里。
 
 /// 最高等级。
@@ -50,7 +50,7 @@ struct JobCurve {
     magic_attack: Endpoints,
     physical_defense: Endpoints,
     magic_defense: Endpoints,
-    mana: f64,
+    mana: Endpoints,
 }
 
 const WARRIOR: JobCurve = JobCurve {
@@ -59,7 +59,7 @@ const WARRIOR: JobCurve = JobCurve {
     magic_attack: Endpoints::new(0.0, 0.0),
     physical_defense: Endpoints::new(1.0, 1_903.0),
     magic_defense: Endpoints::new(0.5, 958.0),
-    mana: 181.0,
+    mana: Endpoints::new(181.0, 3_600.0),
 };
 
 const MAGE: JobCurve = JobCurve {
@@ -68,7 +68,7 @@ const MAGE: JobCurve = JobCurve {
     magic_attack: Endpoints::new(0.0, 2_194.0),
     physical_defense: Endpoints::new(1.0, 961.0),
     magic_defense: Endpoints::new(0.5, 1_659.0),
-    mana: 229.0,
+    mana: Endpoints::new(229.0, 9_800.0),
 };
 
 const PRIEST: JobCurve = JobCurve {
@@ -77,7 +77,7 @@ const PRIEST: JobCurve = JobCurve {
     magic_attack: Endpoints::new(0.0, 1_747.0),
     physical_defense: Endpoints::new(1.0, 962.0),
     magic_defense: Endpoints::new(0.5, 648.0),
-    mana: 181.0,
+    mana: Endpoints::new(181.0, 7_800.0),
 };
 
 const WARLOCK: JobCurve = JobCurve {
@@ -86,7 +86,7 @@ const WARLOCK: JobCurve = JobCurve {
     magic_attack: Endpoints::new(0.0, 1_996.0),
     physical_defense: Endpoints::new(1.0, 967.0),
     magic_defense: Endpoints::new(0.5, 971.0),
-    mana: 169.0,
+    mana: Endpoints::new(169.0, 7_200.0),
 };
 
 fn curve_of(job: u32) -> &'static JobCurve {
@@ -103,7 +103,7 @@ fn curve_of(job: u32) -> &'static JobCurve {
 pub struct LevelBase {
     /// 生命上限基础。
     pub hp: f64,
-    /// 法术值上限基础（恒定，不随等级涨）。
+    /// 法术值上限基础（随等级线性成长）。
     pub mana: f64,
     /// 物理攻击基础。
     pub attack: f64,
@@ -120,7 +120,7 @@ pub fn level_base(job: u32, level: u32) -> LevelBase {
     let curve = curve_of(job);
     LevelBase {
         hp: curve.hp.at(level),
-        mana: curve.mana,
+        mana: curve.mana.at(level),
         attack: curve.attack.at(level),
         magic_attack: curve.magic_attack.at(level),
         physical_defense: curve.physical_defense.at(level),
@@ -157,11 +157,17 @@ mod tests {
     }
 
     #[test]
-    fn 法术值基础恒定不随等级涨() {
-        for job in [JOB_WARRIOR, JOB_MAGE, JOB_PRIEST, JOB_WARLOCK] {
-            near(level_base(job, 1).mana, level_base(job, 120).mana);
-        }
-        near(level_base(JOB_MAGE, 60).mana, 229.0);
+    fn 法术值基础随等级线性成长() {
+        near(level_base(JOB_WARRIOR, 1).mana, 181.0);
+        near(level_base(JOB_MAGE, 1).mana, 229.0);
+        near(level_base(JOB_PRIEST, 1).mana, 181.0);
+        near(level_base(JOB_WARLOCK, 1).mana, 169.0);
+        near(level_base(JOB_WARRIOR, 120).mana, 3_600.0);
+        near(level_base(JOB_MAGE, 120).mana, 9_800.0);
+        near(level_base(JOB_PRIEST, 120).mana, 7_800.0);
+        near(level_base(JOB_WARLOCK, 120).mana, 7_200.0);
+        let mage_60 = 229.0 + (9_800.0 - 229.0) * 59.0 / 119.0;
+        near(level_base(JOB_MAGE, 60).mana, mage_60);
     }
 
     #[test]

@@ -19,6 +19,7 @@
 //! 联调时客户端需要新表：把文件导入 `server/data/Scp/`（`import_script.py --tables …`），
 //! 在 `session.rs` 里 `config.scripts.table("Xxx.cse")` 就能用，不需要改本 crate。
 
+pub mod clan_skill;
 pub mod effect;
 pub mod exp_degression;
 pub mod goods;
@@ -29,6 +30,7 @@ pub mod obfuscation;
 pub mod react;
 pub mod res;
 pub mod scripts;
+pub mod skill_v2;
 pub mod status;
 pub mod cold_time;
 pub mod skill;
@@ -36,8 +38,17 @@ pub mod skill_pick;
 pub mod shop;
 pub mod spawn;
 pub mod table;
+pub mod task;
+pub mod train;
 
+pub use clan_skill::{ClanSkillDef, ClanSkillLevel, ClanSkillTable};
 pub use effect::{EffectEntry, EffectTable};
+pub use skill_v2::{SkillV2Def, SkillV2Level, SkillV2Table};
+pub use task::{
+    TaskCategory, TaskDef, TaskDropRule, TaskObjective, TaskPrereq, TaskReward, TaskTable,
+    TaskText, TaskWaypoint,
+};
+pub use train::{shenmo_occupation, TrainBranchProp, TrainLevelRow, TrainTable};
 pub use exp_degression::ExpDegressionTable;
 pub use goods::{EquipProp, GoodsProp, GoodsTable, MedicaProp};
 pub use horse::{
@@ -90,6 +101,14 @@ pub struct Config {
     /// 职业坐骑表（`Horse.cse`，12 条）。缺表时是空表 —— 骑乘系统整体关闭，
     /// 右键灵笛只扣数量、不上骑（比下发一个错误外观组把人物搞成「脚下空」安全）。
     pub horse: HorseTable,
+    /// 神魔修验常驻成长表（`client/5ec38845_train_add_prop.cse`）。
+    pub train: TrainTable,
+    /// 神魔技能树（`SkillV2.res`）。
+    pub skill_v2: SkillV2Table,
+    /// 氏族/修炼 8 项被动技能（`client/d63fd889_skill_require.res`）。
+    pub clan_skill: ClanSkillTable,
+    /// 任务配置表（`tasks.res`）。
+    pub tasks: TaskTable,
 }
 
 impl Config {
@@ -240,6 +259,33 @@ impl Config {
             eprintln!("[hx2-config] 坐骑表：共 {} 条职业坐骑", horse.len());
         }
 
+        let train = TrainTable::load_file(directory.join("client/5ec38845_train_add_prop.cse"))
+            .unwrap_or_default();
+        if !train.is_empty() {
+            eprintln!("[hx2-config] 修验成长表：共 {} 级", train.len());
+        }
+
+        let skill_v2 = scripts
+            .objects("SkillV2.res")
+            .map(SkillV2Table::from_res)
+            .unwrap_or_default();
+        if !skill_v2.is_empty() {
+            eprintln!("[hx2-config] 神魔技能表：共 {} 项", skill_v2.len());
+        }
+
+        let clan_skill = scripts
+            .objects("d63fd889_skill_require.res")
+            .map(ClanSkillTable::from_res)
+            .unwrap_or_default();
+        if !clan_skill.is_empty() {
+            eprintln!("[hx2-config] 氏族修炼表：共 {} 项", clan_skill.len());
+        }
+
+        let tasks = TaskTable::load_file(directory.join("tasks.res")).unwrap_or_default();
+        if !tasks.is_empty() {
+            eprintln!("[hx2-config] 任务表：共 {} 个任务", tasks.len());
+        }
+
         Ok(Self {
             map_infor,
             monster,
@@ -255,6 +301,10 @@ impl Config {
             statuses,
             shop,
             horse,
+            train,
+            skill_v2,
+            clan_skill,
+            tasks,
         })
     }
 }

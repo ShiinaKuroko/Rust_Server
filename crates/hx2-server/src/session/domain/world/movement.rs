@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::io;
 use crate::session::{ACTION_PLAYER_LOGOUT, AppState, CLIENT_THING_ACTION_OFFSET, ThingId, UI_SETTINGS_BODY_LEN, WorldState};
-use crate::session::infra::hex_preview;
 use crate::session::infra::send_via;
 use crate::session::domain::world::scene::sync_view;
 use crate::session::domain::world::scene_enter::send_hero_context;
@@ -73,43 +72,72 @@ pub(crate) fn handle_client_move(
         }
     };
 
-    // 临时诊断：把前 80 个移动包的原始字节打出来，用来确认客户端上报的坐标域。
-    // 服务端会跑到 (374,255)，但北郡一 mapinfor 只声明 251x380 —— 要么客户端用
-    // 另一套坐标单位（半格 / 等轴测域），要么解析偏移不对，只有原始字节能定性。
-    {
-        static MOVE_LOG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seen = MOVE_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if seen < 80 {
-            let first = path.first().map(|point| {
-                let (x, y) = (point.x, point.y);
-                (x, y)
-            });
-            let last = path.last().map(|point| {
-                let (x, y) = (point.x, point.y);
-                (x, y)
-            });
-            println!(
-                "[{peer}]   移动原始 {} 字节 field={field} 点数={} 首={first:?} 末={last:?} : {}",
-                packet.len(),
-                path.len(),
-                hex_preview(&packet, 40)
+    if let Some(actor_id) = actor_id {
+        // 读条期间禁止移动：把角色钉回当前格并拦截路径。
+        if world_state
+            .mount
+            .casts
+            .iter()
+            .any(|cast| cast.actor_id == actor_id as i32)
+        {
+            if let Some(current) = world_state.world.current_tile(thing_id) {
+                let _ = crate::session::domain::mount::send_stop_at(
+                    writer,
+                    actor_id as i32,
+                    current,
+                );
+            }
+            let _ = crate::session::domain::notice::push_system_message(
+                writer,
+                actor_id as i32,
+                crate::session::domain::notice::NOTICE_TYPE_FLOAT,
+                "读条期间无法移动",
+            );
+            return Ok(());
+        }
+
+        // 移动取消待完成的读条/蓄气。
+        if let Some(rt) = world_state.actors.get_mut(&i64::from(actor_id)) {
+            rt.cancel_prepare();
+        }
+        // 移动自动取消「雾隐迷踪」（组 33）。
+        let move_now = crate::session::domain::actor::runtime::now_ms();
+        if crate::session::domain::status::cancel_actor_status_group(
+            state,
+            world_state,
+            peer,
+            actor_id as i32,
+            33,
+            move_now,
+            writer,
+        ) {
+            let _ = crate::session::domain::notice::push_notice(
+                writer,
+                actor_id as i32,
+                "移动取消了「雾隐迷踪」",
             );
         }
-    }
 
-    // 无影神行生效期间，客户端点地面不是「走过去」而是「瞬移过去」：
-    // 服务端这边也只认落点，不走 move_along 的逐格推演。
-    if let Some(actor_id) = actor_id {
+        // 无影神行选地待命期间，左键点地面不是走过去，而是定在原地开始读条，
+        // 读条完成后直接瞬移到目的地周边最近的可走格。
         if world_state.mount.ground_teleport.remove(&i64::from(actor_id)) {
+            let _ = crate::session::domain::mount::send_cursor_mode(writer, actor_id as i32, 0);
+            if let Some(current) = world_state.world.current_tile(thing_id) {
+                let _ = crate::session::domain::mount::send_stop_at(
+                    writer,
+                    actor_id as i32,
+                    current,
+                );
+            }
             if let Some(target) = path.last().copied() {
-                let (to_x, to_y) = (target.x, target.y);
-                println!("[{peer}]   无影神行 → ({to_x}, {to_y})");
-                crate::session::domain::mount::teleport_with_broadcast(
+                crate::session::domain::mount::start_ground_teleport_cast(
                     state,
                     world_state,
                     peer,
                     actor_id as i32,
+                    actor_id,
                     target,
+                    writer,
                 )?;
                 return Ok(());
             }

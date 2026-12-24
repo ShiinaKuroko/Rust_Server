@@ -3,7 +3,6 @@
 //! 世界状态由 `WorldLoop` 线程独占持有；对外的动作入口从 `contract` 进来，
 //! 但 item / status 这两个域会直接调本域的原子能力（重发主角上下文、tick 状态）。
 
-pub(crate) mod combat;
 pub(crate) mod movement;
 pub(crate) mod runtime;
 pub(crate) mod scene;

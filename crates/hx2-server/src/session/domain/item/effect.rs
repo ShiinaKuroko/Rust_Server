@@ -15,7 +15,8 @@ use crate::session::domain::actor::push_sync_prop;
 use crate::session::domain::notice::push_notice;
 use crate::session::domain::status::{
     higher_level_conflict, minutes_ceil, resync_panel_after_buff, restore_block_reason,
-    restore_refresh_blocked, same_level_refresh_blocked, send_status, STATUS_ADD, STATUS_REMOVE,
+    restore_refresh_blocked, same_level_refresh_blocked, send_cure_flow, send_status, STATUS_ADD,
+    STATUS_REMOVE,
 };
 use crate::session::world_state::WorldState;
 use crate::session::AppState;
@@ -163,6 +164,14 @@ pub(crate) fn use_consumable(
         }
     }
 
+    if hp_gain == 0 && mp_gain == 0 && pending.is_empty() {
+        println!(
+            "[{peer}]   使用物品 {goods_id}（作用「{}」）：结算结果为 0 且无状态可挂，拒绝消耗",
+            react.name
+        );
+        return Ok(false);
+    }
+
     // 同组只保留一个等级：高等级覆盖低等级，低等级直接拒绝（不扣数量）。
     //
     // 客户端的 CStatus 表是 32 个槽，AddStatus（StatusClient!0x100074D0）只在
@@ -231,10 +240,12 @@ pub(crate) fn use_consumable(
             for existing in list.drain(..) {
                 if existing.group_id != status.group_id {
                     keep.push(existing);
-                } else if existing.status_id != status.status_id {
+                } else {
+                    // 客户端 StatusClient!sub_100074D0 对同 (group_id, level) 的二次
+                    // STATUS_ADD 会直接丢弃新对象，不会重置计时也不会重播光效，
+                    // 所以无论同档刷新还是换档覆盖都必须先发 REMOVE 再发 ADD。
                     replaced.push(existing);
                 }
-                // 同 status_id 的旧状态直接丢掉：等价于刷新，不用发 REMOVE。
             }
             *list = keep;
             list.push(status.clone());
@@ -251,7 +262,16 @@ pub(crate) fn use_consumable(
     );
 
     // 瞬时结算（瞬补药就是这条路径：Time = 25，PicID = 0，连状态包都不发）。
-    let (hp_after, mp_after, hp_changed, mp_changed) = {
+    let (
+        before_hp,
+        hp_after,
+        hp_max,
+        before_mp,
+        mp_after,
+        mp_max,
+        hp_changed,
+        mp_changed,
+    ) = {
         let Some(runtime) = world_state.actors.get_mut(&key) else {
             println!("[{peer}]   物品 {goods_id} → actor {actor_id} 不在线，忽略本次使用");
             return Ok(false);
@@ -274,21 +294,30 @@ pub(crate) fn use_consumable(
             );
         }
         (
+            before_hp,
             runtime.hp,
+            runtime.hp_max,
+            before_mp,
             runtime.mp,
+            runtime.mp_max,
             runtime.hp != before_hp,
             runtime.mp != before_mp,
         )
     };
+    let actual_hp_healed = hp_after.saturating_sub(before_hp);
+    let actual_mp_restored = mp_after.saturating_sub(before_mp);
     if hp_changed {
         push_sync_prop(writer, actor_id, PROP_HP, hp_after)?;
+        if actual_hp_healed > 0 {
+            send_cure_flow(writer, actor_id, actual_hp_healed)?;
+        }
     }
     if mp_changed {
         push_sync_prop(writer, actor_id, PROP_MP, mp_after)?;
     }
 
     println!(
-        "[{peer}]   使用物品 {goods_id}（作用「{}」）：瞬回 血{hp_gain} 蓝{mp_gain}，挂 {} 个状态、顶掉 {} 个旧档",
+        "[{peer}] [公式DEBUG][药品] 物品={goods_id} 作用「{}」 瞬回HP={hp_gain}(实回+{actual_hp_healed}, {before_hp}->{hp_after}/{hp_max}) 瞬回MP={mp_gain}(实回+{actual_mp_restored}, {before_mp}->{mp_after}/{mp_max}) 挂{}个状态 顶掉{}个旧状态",
         react.name,
         newly.len(),
         replaced.len()
@@ -310,9 +339,23 @@ pub(crate) fn use_consumable(
         }
     }
     for status in &newly {
+        let (pic_id, light_effect) = state
+            .config
+            .statuses
+            .get(status.group_id)
+            .map(|group| (group.pic_id, group.light_effect))
+            .unwrap_or((0, -1));
         println!(
-            "[{peer}]     状态 {}({}) 组{} 等级{} 到期 {}ms",
-            status.name, status.status_id, status.group_id, status.level, status.expires_at_ms
+            "[{peer}] [公式DEBUG][药品]   状态 {}({}) {}#{} hp/跳={} mp/跳={} 间隔={}ms LightEffect={light_effect} PicID={pic_id} 下发={} 剩余={}ms",
+            status.name,
+            status.status_id,
+            status.group_id,
+            status.level,
+            status.hp_per_pulse,
+            status.mp_per_pulse,
+            status.pulse_interval_ms,
+            status.sent_to_client,
+            status.remaining_ms(now_ms)
         );
         if status.sent_to_client {
             send_status(writer, actor_id, status, now_ms, STATUS_ADD)?;

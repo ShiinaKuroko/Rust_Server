@@ -1,8 +1,9 @@
 use super::*;
 
-use crate::session::contract::select::{
-    appearance_from_equipment, debug_equipment, DEBUG_ACCOUNT_LEVEL, DEBUG_EQUIP_SMELT_LEVEL,
+use crate::session::domain::actor::starter::{
+    debug_equipment, parse_gm_create_mode, DEBUG_ACCOUNT_LEVEL, DEBUG_EQUIP_SMELT_LEVEL,
 };
+use crate::session::contract::select::appearance_from_equipment;
 use crate::session::domain::item::{CONTAINER_EQUIPMENT, CONTAINER_INVENTORY, THING_SC_CONTAINER};
 use crate::session::domain::world::movement::{
     handle_move_mode, next_walk_style, walk_style_speed_level, WALK_STYLE_RUN, WALK_STYLE_SIT,
@@ -505,7 +506,6 @@ fn take_from_depot_when_bag_full_keeps_item_and_notifies() {
 
 #[test]
 fn gm_create_mode_parses_level_and_gma() {
-    use crate::session::contract::select::parse_gm_create_mode;
     assert_eq!(parse_gm_create_mode("GM01"), (1, false));
     assert_eq!(parse_gm_create_mode("GM20"), (20, false));
     assert_eq!(parse_gm_create_mode("gm40"), (40, false));

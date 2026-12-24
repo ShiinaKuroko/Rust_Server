@@ -8,15 +8,15 @@ use std::sync::mpsc::Sender;
 use std::io;
 use crate::session::{AppState, DebugOverride, POINTS, SessionState, Thing, ThingId, WorldState, actor};
 use crate::session::infra::send_via;
-use crate::session::domain::actor::panel::gear_panel_bonus;
+use crate::session::domain::actor::panel::{compute_hero_panel_ex, status_panel_state};
 use crate::session::domain::world::movement::WALK_STYLE_RUN;
 use crate::session::domain::world::movement::WALK_STYLE_SIT;
 use crate::session::domain::world::movement::WALK_STYLE_WALK;
 use crate::session::domain::world::movement::load_ui_settings;
 use crate::session::domain::world::movement::send_move_mode;
 use crate::session::domain::world::movement::walk_style_speed_level;
-use crate::session::domain::world::scene::public_packet_uid;
-use crate::session::domain::world::world_tick::spawn_map_things;
+use crate::session::domain::world::scene::{maybe_send_mounted_monster_stand, public_packet_uid};
+use crate::session::domain::monster::spawn_map_things;
 use crate::session::domain::item::{send_container_contents, send_clean_show, CONTAINER_EQUIPMENT, CONTAINER_INVENTORY};
 
 /// 把角色放进世界：地图不存在就先按 mapinfor 的尺寸建一张。
@@ -76,7 +76,8 @@ pub(crate) fn enter_world(
         // Data/map/*.map 解出 CTile 标志后预生成（头 8 字节是 span,span，后面每格 1 字节）。
         // 没有这个文件时地图照旧建，is_walkable 一律返回 true（旧行为）。
         if let Some(map) = world_state.world.map_mut(map_id) {
-            match std::fs::read(format!("server/data/Map/{map_id}.bin")) {
+            let map_path = state.map_dir.join(format!("{map_id}.bin"));
+            match std::fs::read(&map_path) {
                 Ok(bytes) if bytes.len() >= 8 => {
                     let width = i32::from_le_bytes(bytes[0..4].try_into().unwrap());
                     let height = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -122,13 +123,7 @@ pub(crate) fn enter_world(
     send_container_contents(state, peer, actor_id as i32, CONTAINER_EQUIPMENT, writer)?;
     send_container_contents(state, peer, actor_id as i32, CONTAINER_INVENTORY, writer)?;
 
-    // 1.55) 装备外观快照（CLEAN_SHOW 0x1067）。
-    //       顺序铁律：槽确认 → 属性重算 → CLEAN_SHOW，所以必须排在 (5,1) 与容器之后。
-    //       空装备也要发 16 个零行，否则客户端保留上一帧的外观槽。
-    send_clean_show(state, peer, actor_id as i32, thing_id.0, writer)?;
-
-
-    // 1.6) (5,1) 会把客户端的移动模式重置成「走」，紧接着补一条 0x102C 把它设回玩家上次选的模式。
+    // 1.6) (5,1) 会把客户端的移动模式重置成「走」，紧接着补一条 (5,2) + 0x102C 把它设回玩家上次选的模式。
     //      伪服 hx2_movement_mode_hotfix.py 的注释就是这么说的：模式必须在主角刷新之后应用。
     //      模式存在 actor_move_mode 表里，所以重启客户端 / 重启服务端都还在。
     let saved_move_mode = {
@@ -158,12 +153,60 @@ pub(crate) fn enter_world(
         thing_dir,
     )?;
 
+    // 1.65) 装备外观快照（CLEAN_SHOW 0x1067）。
+    //       顺序铁律：槽确认 → 属性/现场刷新（含 send_move_mode 的 (5,2)）→ CLEAN_SHOW。
+    //       排在 send_move_mode 之后，避免 (5,2) 里的发型/UI 设置把刚挂上的头部装备顶回默认头发。
+    //       空装备也要发 16 个零行，否则客户端保留上一帧的外观槽。
+    send_clean_show(state, peer, actor_id as i32, thing_id.0, writer)?;
+
+    // 1.68) 已学技能全表（0x1007，520 字节）：点亮客户端 K 键技能栏并恢复已学技能等级。
+    crate::session::domain::skill::send_skill_table(state, peer, actor_id as i32, thing_id.0, writer)?;
+
+    // 1.69) 20 格阵营好感度表（0x103F sub=2）：填充客户端 PKClient Part[13]+0x0C，
+    //       否则怪物阵营 0 好感度停在默认值 0（>= -50），全部被判定为不可攻击黄圈。
+    send_camp_relations(peer, writer, thing_id.0)?;
+
+    // 1.70) 神魔修验同步（已入道时补推 0x106F 点亮独立修验经验条与第三快捷栏）。
+    let (shenmo_rec, actor_name_gbk) = state
+        .database
+        .lock()
+        .ok()
+        .map(|db| {
+            let sm = hx2_db::shenmo::load(&db, actor_id as i32).unwrap_or_default();
+            let name = hx2_db::actor::load(&db, actor_id as i32)
+                .ok()
+                .flatten()
+                .map(|r| {
+                    let end = r.szName.iter().position(|&b| b == 0).unwrap_or(r.szName.len());
+                    r.szName[..end].to_vec()
+                })
+                .unwrap_or_default();
+            (sm, name)
+        })
+        .unwrap_or_default();
+    if shenmo_rec.side > 0 {
+        let _ = crate::session::domain::shenmo::send_train_sync(actor_id as i32, &shenmo_rec, writer);
+    }
+
+    // 1.71) 进图回放离线私聊留言与进行中任务大地图标点。
+    let _ = crate::session::domain::chat::replay_offline_inbox(
+        state,
+        actor_id as i32,
+        &actor_name_gbk,
+        writer,
+    );
+    crate::session::domain::task::sync_active_waypoints(state, actor_id as i32, writer);
+
     // 1) 周围已有的人发给我 —— 他们出现在我屏幕上
     for packet in &outcome.visible {
-        if let Some(uid) = public_packet_uid(packet) {
+        let uid = public_packet_uid(packet);
+        if let Some(uid) = uid {
             published.insert(uid);
         }
         send_via(writer, packet)?;
+        if let Some(uid) = uid {
+            maybe_send_mounted_monster_stand(world_state, Some(map_id), uid, writer)?;
+        }
     }
     // 2) 我出现发给周围的人
     let mut announced = 0;
@@ -199,9 +242,8 @@ pub(crate) fn leave_world(
     let broadcasts = {
         match world_state.world.leave(thing_id) {
             Ok(broadcasts) => {
-                // 下线即失效的瞬时状态必须清掉：不清的话重登时 or_insert 会读到
-                // 上一次的血量和冷却，actors 也只增不减（2026-11-22 审查 P2-3）。
                 world_state.actors.remove(&thing_id.0);
+                crate::session::domain::actor::panel::clear_panel_debug_cache(thing_id.0 as i32);
                 broadcasts
             }
             Err(error) => {
@@ -279,18 +321,31 @@ pub(crate) fn send_hero_context(
     // 是否按面板满值重建运行时状态：进图为 true，切行走模式的重发为 false。
     reset_runtime: bool,
 ) -> io::Result<()> {
-    let record = {
-        let database = state
-            .database
-            .lock()
-            .map_err(|_| io::Error::other("数据库锁被毒化"))?;
-        actor::load(&database, actor_id as i32)
-            .map_err(|error| io::Error::other(format!("读角色失败: {error}")))?
-    };
-    let Some(record) = record else {
+    let active_statuses = world_state
+        .status
+        .lists
+        .get(&i64::from(actor_id))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (buff, shapeshift) = status_panel_state(active_statuses);
+    let shenmo_transformed = crate::session::domain::shenmo::is_transformed(active_statuses);
+    let log_tag = if walk_style.is_none() { "进图" } else { "刷新" };
+    let Some(computed) = compute_hero_panel_ex(
+        state,
+        i64::from(actor_id),
+        buff,
+        shapeshift,
+        shenmo_transformed,
+        log_tag,
+    ) else {
         println!("[{peer}]   MAC 里的 actor_id={actor_id} 在库里没有，跳过主角下发");
         return Ok(());
     };
+    let record = computed.record;
+    let panel = computed.player.panel;
+    let level = computed.player.level;
+    let five_slots = computed.five_slots;
+    let shenmo = computed.shenmo;
 
     let name_end = record
         .szName
@@ -298,49 +353,9 @@ pub(crate) fn send_hero_context(
         .position(|byte| *byte == 0)
         .unwrap_or(record.szName.len());
 
-    // 面板走数值体系 V1（`docs/HX2/数值体系-V1.md`）：等级基础 + 五维。
-    // 职业存在 lCampID 里（建角色时写的就是 1~4），等级是 lExploitLevel（1~120）。
-    let job = (record.lCampID as u32).max(1);
-    let level = (record.lExploitLevel as u32).max(1);
-    let five = hx2_actor::five_attr_at(job, level);
-    let gear = gear_panel_bonus(state, actor_id as i32);
-    // 装备词条（效果槽 → 效果表 TypeID）：五维、加算、乘算、结算四段一起并进面板。
-    let affix = crate::session::domain::actor::panel::gear_affix_sum(state, actor_id as i32);
-    // 攻防药水挂的状态（效果槽 6/16/24/26/42）在面板上直接加点数，位置在乘算词条之前，
-    // 所以百分比词条会把它一起放大。这里必须带上，否则喝药后重发上下文会把加成抹掉。
-    let buff = hx2_actor::StatusBonuses::sum_of(
-        world_state
-            .status.lists
-            .get(&i64::from(actor_id))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    );
-    let input = hx2_actor::PanelInput {
-        job,
-        level,
-        five,
-        gear,
-        buff,
-        ..hx2_actor::PanelInput::default()
-    };
-    let panel = if affix.is_empty() {
-        hx2_actor::build_panel(&input)
-    } else {
-        hx2_actor::build_panel_with_affix(&input, &affix)
-    };
     let hp_max = panel.hp_max.round().max(1.0) as u32;
     let mp_max = panel.mp_max.round().max(1.0) as u32;
-    // 面板 24 个属性槽（selector 11..34 → 数据区 0x79..0xD5）。
-    //
-    // 客户端常驻 HUD 只画其中 14 格（`WndMgr!sub_1002AE20` 的 25 个控件里，
-    // 除了五维 5 格、HP/MP 4 格、等级、1005，剩下就是这 14 格）：
-    //   槽 0~3   → 物攻 min/max、法攻 min/max
-    //   槽 12~13 → 物防 min/max
-    //   槽 16~23 → 四系防御（火 / 冰 / 电 / 暗），每系 min+max 成对
-    // 其余 10 槽客户端读了也不画，留着基线值。
-    //
-    // 槽 16~23 的语义是 2026-11-23 用 GM 探针灌 1016~1023 在客户端截图确认的：
-    // 面板显示成「火防 1016-1017 / 冰防 1018-1019 / 电防 1020-1021 / 暗防 1022-1023」。
+    // 常驻 HUD 只画 24 槽中的 14 格：0~3 物攻/法攻，12~13 物防，16~23 火/冰/电/暗防（WndMgr!sub_1002AE20）。
     let to_u32 = |value: f64| value.round().max(0.0) as u32;
     let mut slots = [hx2_proto::thing::HERO_BASE_STAT; hx2_proto::thing::ATTRIBUTE_SLOT_COUNT];
     slots[0] = to_u32(panel.attack.0);
@@ -357,19 +372,6 @@ pub(crate) fn send_hero_context(
     slots[21] = to_u32(panel.lightning_defense.1);
     slots[22] = to_u32(panel.dark_defense.0);
     slots[23] = to_u32(panel.dark_defense.1);
-    // 五维落点见 `thing::FIVE_ATTR_OFFSETS`：力 0x65 / 体 0x69 / 智 0x71 / 精 0x75 / 敏 0x6D。
-    //
-    // **必须带上五维词条**：面板上的物攻 / 生命是按「基础五维 + 词条五维」算出来的
-    //（`build_panel_with_affix` 第 1 段），这里若只发基础五维，客户端就会出现
-    //「物攻按 456 力量算、力量格却写 288」的自相矛盾。
-    let affix_five = affix.five_bonus();
-    let five_slots = [
-        (five.strength + affix_five.strength).max(0) as u32,
-        (five.constitution + affix_five.constitution).max(0) as u32,
-        (five.wisdom + affix_five.wisdom).max(0) as u32,
-        (five.spirit + affix_five.spirit).max(0) as u32,
-        (five.dexterity + affix_five.dexterity).max(0) as u32,
-    ];
     // 血量读存档，**不自动回满**（用户 2026-11-23：「创建角色满血，读取角色的时候就读取角色
     // 最后一次的数据，下线 1 血上线还是 1 血」）。
     //
@@ -387,8 +389,13 @@ pub(crate) fn send_hero_context(
     } else {
         world_state
             .actors
-            .get(&i64::from(actor_id))
-            .map(|runtime| (runtime.hp, runtime.hp_max, runtime.mp, runtime.mp_max))
+            .get_mut(&i64::from(actor_id))
+            .map(|runtime| {
+                // 换装 / 学被动技能 / Buff 变更重发上下文时，同步最新血蓝上限，
+                // 当前血蓝保留不变（仅在上限降低时被钳制）。
+                runtime.sync_caps(hp_max as i32, mp_max as i32);
+                (runtime.hp, runtime.hp_max, runtime.mp, runtime.mp_max)
+            })
     };
     let (hp, hp_max, mp, mp_max) = match live {
         Some((live_hp, live_hp_max, live_mp, live_mp_max)) => (
@@ -417,13 +424,25 @@ pub(crate) fn send_hero_context(
         if reset_runtime {
             world_state.actors.insert(
                 i64::from(actor_id),
-                crate::session::domain::actor::runtime::ActorRuntime::new(hp as i32, mp as i32),
+                crate::session::domain::actor::runtime::ActorRuntime::with_current(
+                    hp as i32,
+                    hp_max as i32,
+                    mp as i32,
+                    mp_max as i32,
+                ),
             );
         } else {
             world_state
                 .actors
                 .entry(i64::from(actor_id))
-                .or_insert_with(|| crate::session::domain::actor::runtime::ActorRuntime::new(hp as i32, mp as i32));
+                .or_insert_with(|| {
+                    crate::session::domain::actor::runtime::ActorRuntime::with_current(
+                        hp as i32,
+                        hp_max as i32,
+                        mp as i32,
+                        mp_max as i32,
+                    )
+                });
         }
     }
     // 只在纠正过存档值（0 血兜底 / 超上限钳制）时写回，避免每次进图都白写一次库。
@@ -574,6 +593,9 @@ pub(crate) fn send_hero_context(
         // `sub_1007BBC0(v6 + 245, 80)` 解析它来恢复显示开关。我们不填它就永远是默认值，
         // 这是「设置重登就丢」的根因。
         ui_settings: load_ui_settings(state, actor_id),
+        shenmo_side: u32::from(shenmo.side),
+        shenmo_level: u32::from(shenmo.train_level),
+        shenmo_exp: shenmo.train_exp,
     };
 
     // UID 用 (actor_id, 0)：客户端只拿它当实体标识，服务端说多少就是多少。
@@ -668,4 +690,47 @@ pub(crate) fn replay_hero_context(
         tile,
         false,
     )
+}
+
+/// 下发 20 格阵营好感度表（S→C `0x103F` 子命令 2，共 100 字节）。
+pub(crate) fn send_camp_relations(
+    peer: &str,
+    writer: &Sender<Vec<u8>>,
+    uid: i64,
+) -> io::Result<()> {
+    let body = hx2_proto::action::encode_pk_camp_relations_body(
+        &hx2_proto::action::DEFAULT_PLAYER_CAMP_RELATIONS,
+    );
+    let mut packet = [0u8; 128];
+    let length = hx2_proto::wire::encode_thing_action(
+        uid,
+        hx2_proto::action::ACTION_PK_MODE,
+        &body,
+        &mut packet,
+    )
+    .map_err(|error| io::Error::other(format!("0x103F sub=2 编码失败: {error:?}")))?;
+    send_via(writer, &packet[..length])?;
+    println!("[{peer}]   下发阵营好感度表 (0x103F sub=2, 20 槽, camp0=-100)");
+    Ok(())
+}
+
+/// 下发 PK 模式同步（S→C `0x103F` 子命令 6，共 17 字节）。
+pub(crate) fn send_pk_mode_sync(
+    peer: &str,
+    writer: &Sender<Vec<u8>>,
+    uid: i64,
+    mode: u8,
+) -> io::Result<()> {
+    let body = hx2_proto::action::encode_pk_mode_sync_body(mode);
+    let mut packet = [0u8; 32];
+    let length = hx2_proto::wire::encode_thing_action(
+        uid,
+        hx2_proto::action::ACTION_PK_MODE,
+        &body,
+        &mut packet,
+    )
+    .map_err(|error| io::Error::other(format!("0x103F sub=6 编码失败: {error:?}")))?;
+    send_via(writer, &packet[..length])?;
+    println!("[{peer}]   下发 PK 模式同步 (0x103F sub=6, mode={mode})");
+    Ok(())
 }

@@ -33,12 +33,25 @@ pub struct EffectEntry {
     pub effect_id: i32,
     /// 所属组的 `TypeID`，决定是哪一类属性（映射见 `hx2_actor::AffixKind::from_type_id`）。
     pub type_id: i32,
-    /// 数值。`Params = 1` 表示 +1。
+    /// 数值。`Params = 1` 表示 +1；逗号列表 `506,1000` 时取第一项 `506`。
     pub params: i32,
+    /// `Params` 的完整整数数组（如持续回复药的 `[506, 1000]` 表示每秒回复 506、间隔 1000ms）。
+    pub param_list: Vec<i32>,
     /// 条目名（`Object 力量 = 3` 里的「力量」）。
     pub name: String,
     /// `Des` 文案，客户端 tooltip 用的同一句。
     pub description: String,
+}
+
+impl EffectEntry {
+    /// 逗号列表第二个参数（如 `506,1000` 中的 `1000`ms 结算间隔）。
+    pub fn pulse_interval_ms(&self) -> Option<u32> {
+        self.param_list
+            .get(1)
+            .copied()
+            .filter(|&ms| ms > 0)
+            .and_then(|ms| u32::try_from(ms).ok())
+    }
 }
 
 /// 效果表：按效果 ID 查。
@@ -59,7 +72,8 @@ impl EffectTable {
                 let Some(effect_id) = entry.prop_i32("ID") else {
                     continue;
                 };
-                let params = entry.prop_i32("Params").unwrap_or(0);
+                let param_list = entry.prop_i32_list("Params");
+                let params = param_list.first().copied().unwrap_or(0);
                 let description = entry.prop("Des").unwrap_or_default().trim().to_string();
                 by_id.insert(
                     effect_id,
@@ -67,6 +81,7 @@ impl EffectTable {
                         effect_id,
                         type_id,
                         params,
+                        param_list,
                         name: entry.name.clone(),
                         description,
                     },
@@ -218,5 +233,27 @@ Object 增加物理防御百分比 = 25
         let root = res::parse(text).expect("样本应当能解析");
         let table = EffectTable::from_res(&root);
         assert_eq!(table.find_id(25, 5), Some(2519), "两条同值，取 ID 小的");
+    }
+
+    #[test]
+    fn parses_comma_separated_params_for_potions() {
+        let text = r#"
+Object 法力恢复 = 35
+{
+	TypeID = 35
+	Object 持续补魔蓝瓶6 = 1933
+	{
+		Des = 每秒回复506点法术值
+		ID = 3535
+		Params =  506,1000
+	}
+}"#;
+        let root = res::parse(text).expect("样本应当能解析");
+        let table = EffectTable::from_res(&root);
+        let entry = table.get(3535).expect("3535 应当存在");
+        assert_eq!(entry.type_id, 35);
+        assert_eq!(entry.params, 506);
+        assert_eq!(entry.param_list, vec![506, 1000]);
+        assert_eq!(entry.pulse_interval_ms(), Some(1000));
     }
 }

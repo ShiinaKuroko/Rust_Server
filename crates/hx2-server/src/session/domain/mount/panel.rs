@@ -157,7 +157,14 @@ fn skill_rows(record: &hx2_db::mount::MountRecord) -> Vec<HashMap<String, String
             row.insert(
                 "action".to_string(),
                 if known && definition.active {
-                    format!("　<a href=\"mount:cast {index}\" size=\"14\">【发动】</a>")
+                    if definition.effect == skill::SkillEffect::Waypoints {
+                        // 灵兽识途直接打开记录点面板，不先读条、不扣饥饿度。
+                        "　<a href=\"mount:waypoints\" size=\"14\">【发动】</a>".to_string()
+                    } else {
+                        format!(
+                            "　<a href=\"mount:cast {index}\" size=\"14\" closewindow=\"1\">【发动】</a>"
+                        )
+                    }
                 } else {
                     String::new()
                 },
@@ -177,19 +184,47 @@ fn skill_rows(record: &hx2_db::mount::MountRecord) -> Vec<HashMap<String, String
 /// 内容区只有 240px 宽，一句话太长会被客户端截断；而且只说事实与下一步
 /// （见 AGENTS.md 第 8 节），不写概率数字 —— 概率是内部规则。
 fn next_tier_vars(record: &hx2_db::mount::MountRecord) -> (String, String) {
-    let tier = skill::tier_of(record.intimacy);
-    if tier as usize >= skill::MOUNT_SKILLS.len() {
+    let start = skill::tier_of(record.intimacy) as usize;
+    if let Some(index) = (start..skill::MOUNT_SKILLS.len())
+        .find(|&idx| !skill::has_skill(record, skill::MOUNT_SKILLS[idx].name))
+    {
+        let threshold = skill::INTIMACY_TIERS[index];
+        let next = skill::MOUNT_SKILLS[index].name;
         return (
-            "已达最高档".to_string(),
-            "六个灵兽技能的门槛都已达成".to_string(),
+            format!("下一档：亲密度 {threshold}"),
+            format!("可领悟：{next}（当前 {}）", record.intimacy),
         );
     }
-    let threshold = skill::INTIMACY_TIERS[tier as usize];
-    let next = skill::MOUNT_SKILLS[tier as usize].name;
-    (
-        format!("下一档：亲密度 {threshold}"),
-        format!("可能领悟：{next}（当前 {}）", record.intimacy),
-    )
+    let all_learned = skill::MOUNT_SKILLS
+        .iter()
+        .all(|def| skill::has_skill(record, def.name));
+    if all_learned {
+        (
+            "全部技能已领悟".to_string(),
+            "六个灵兽技能均已掌握".to_string(),
+        )
+    } else {
+        (
+            "后续档位均已领悟".to_string(),
+            "可用丹顶红回落补学前置技能".to_string(),
+        )
+    }
+}
+
+/// 桂花糕即将跨过未领悟技能门槛时的二次确认页。
+pub(crate) fn build_guihuagao_confirm_html(
+    state: &Arc<AppState>,
+    intimacy: u32,
+    after_intimacy: u32,
+    threshold: u32,
+    skill_name: &str,
+) -> Vec<u8> {
+    let vars = Vars::new()
+        .text("intimacy", intimacy.to_string())
+        .text("after_intimacy", after_intimacy.to_string())
+        .text("threshold", threshold.to_string())
+        .text("skill_name", skill_name);
+    render(state, "mount/guihuagao_confirm", &vars)
 }
 
 /// 主页面。
@@ -210,7 +245,10 @@ pub(crate) fn build_html(state: &Arc<AppState>, actor_id: i32, last_result: &str
         Some(need) => format!("{}/{need}", record.exp),
         None => "已满级".to_string(),
     };
-    let ride_skill_display = format!("{ride_skill_level}级 ({ride_skill_exp})");
+    let ride_skill_display = match super::ride_skill_next_threshold(ride_skill_exp) {
+        Some(next) => format!("{ride_skill_level}级 ({ride_skill_exp}/{next})"),
+        None => format!("{ride_skill_level}级 (已满级)"),
+    };
 
     let (hint, hint_color) = hunger_hint(record.hunger);
     let vars = head_vars(&record)
@@ -295,9 +333,15 @@ pub(crate) fn build_waypoints_html(
         match found {
             Some(item) => {
                 let name = waypoint_map_name(state, item.map_id, &item.map_name);
+                let (show_x, show_y) = super::command::tile_to_display_coord(
+                    state,
+                    item.map_id,
+                    item.x,
+                    item.y,
+                );
                 row.insert(
                     "text".to_string(),
-                    format!("{}. {} ({},{})", slot + 1, name, item.x, item.y),
+                    format!("{}. {} ({},{})", slot + 1, name, show_x, show_y),
                 );
                 row.insert("color".to_string(), "235,235,235".to_string());
                 row.insert(

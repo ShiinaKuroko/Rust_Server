@@ -123,6 +123,17 @@ pub struct AppState {
     pub debug_overrides: Mutex<DebugOverrides>,
     /// 面板模板引擎。HTML 全在 `server/data/html/`，改文件存盘即生效。
     pub html: crate::html::Engine,
+    /// 地形阻挡 `.bin` 目录（优先编译期清单相对路径，回退 cwd 相对路径）。
+    pub map_dir: std::path::PathBuf,
+}
+
+fn resolve_map_dir() -> std::path::PathBuf {
+    let manifest_map = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/Map"));
+    if manifest_map.exists() {
+        manifest_map
+    } else {
+        std::path::PathBuf::from("server/data/Map")
+    }
 }
 
 impl AppState {
@@ -134,17 +145,6 @@ impl AppState {
         commands: Sender<ClientCommand>,
         html: crate::html::Engine,
     ) -> Self {
-        // 移动模式要跨重启保存：玩家切到「走」以后重开客户端还得是「走」。
-        // 角色级 UI 设置（九个显示开关 + 快捷栏，共 80 字节）：客户端只在退出时上报一次，
-        // 进图靠私有上下文 +0xF5 那段恢复，服务端不解析内容、只当黑盒搬运。
-        // 仓库等级（1..=5）：页数就等于等级，开窗时当 param[48] 发下去。
-        // 三张表的 DDL 与 DAO 都在 hx2-db::session_tables。
-        hx2_db::session_tables::ensure_tables(database.connection());
-        // PK 模式**不建表、不落库**。客户端 CPlayerPKManager 的构造函数
-        // （PKClient!sub_1000C350）把模式字段清零，而且全模块没有任何
-        // 「收到服务端模式并设置」的路径（唯一的 4159 处理器 sub_1000B4E0
-        // 只处理 0/1/2/6/7/8/10 这几个「看别人」的子类型）。
-        // 所以存了也送不回去，进游戏必然回到练级模式 —— 用户 2026-11-22 拍板接受重置。
         // 升级曲线：读不到表就是空表，那之后所有加经验都不升级（`LevelTable::apply` 空表直接返回）。
         let levels = config
             .scripts
@@ -165,6 +165,7 @@ impl AppState {
             commands: Mutex::new(commands),
             debug_overrides: Mutex::new(DebugOverrides::new()),
             html,
+            map_dir: resolve_map_dir(),
         }
     }
 }

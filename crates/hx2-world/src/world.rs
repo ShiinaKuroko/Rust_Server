@@ -640,6 +640,40 @@ impl World {
         recipients.dedup();
         Ok(vec![Broadcast { recipients, packet }])
     }
+
+    /// 技能冲锋位移：更新服务端坐标与九宫格挂载，返回旧格与新格视野内玩家合集（不发 `0x1003`）。
+    ///
+    /// 调用方负责广播 `0x1018`（`CrtCmdChangeLocForSkill`）驱动客户端冲锋动作。
+    pub fn relocate_for_skill(
+        &mut self,
+        id: ThingId,
+        destination: POINTS,
+    ) -> Result<Vec<ThingId>, WorldError> {
+        let map_id = self
+            .maps
+            .values()
+            .find(|map| map.things.contains_key(&id))
+            .map(|map| map.map_id)
+            .ok_or(WorldError::NotFound(id))?;
+        let map = self.maps.get_mut(&map_id).expect("刚找到的地图");
+        let old_tile = {
+            let thing = map.thing_mut(id).ok_or(WorldError::NotFound(id))?;
+            let old_tile = thing.tile;
+            thing.tile = destination;
+            thing.snapshot.ptLoc = destination;
+            old_tile
+        };
+        if old_tile != destination {
+            map.detach(id, old_tile);
+            map.attach(id, destination);
+        }
+        self.moving.remove(&id);
+        let mut recipients = map.visible_ids(old_tile);
+        recipients.extend(map.visible_ids(destination));
+        recipients.sort();
+        recipients.dedup();
+        Ok(recipients)
+    }
 }
 
 /// `enCrt_State_Move`：移动状态。完整枚举在 `SrcServer/ThingServer/CrtState*.h`，

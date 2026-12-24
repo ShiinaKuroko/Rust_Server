@@ -220,7 +220,18 @@ pub(crate) fn use_goods_item(
     // 再收到格子里的数字变少。顺序反了会闪一下旧血量。
     // 坐骑饲料先于通用消耗品判定：大豆 24002 / 晖明丹 24003 在 Warrant.cse（凭证类），
     // 没有 medica 字段也没有 reactid，走 use_consumable 会被直接判「没作用」。
-    let consumed = if crate::session::domain::mount::is_mount_feed(goods.goods_id) {
+    let consumed = if let Some(shenmo_consumed) =
+        crate::session::domain::shenmo::try_use_shenmo_item(
+            state,
+            world_state,
+            peer,
+            actor_id,
+            goods.goods_id,
+            writer,
+        )?
+    {
+        shenmo_consumed
+    } else if crate::session::domain::mount::is_mount_feed(goods.goods_id) {
         crate::session::domain::mount::feed_mount(state, world_state, peer, actor_id as u32, goods.goods_id, writer)?
     } else {
         crate::session::domain::item::use_consumable(
@@ -451,9 +462,9 @@ pub(crate) fn wear_from_bag(
         &[target],
         writer,
     )?;
-    send_clean_show(state, peer, actor_id, i64::from(actor_id), writer)?;
-    // 装备变了面板必须重算：只发外观的话属性面板还是旧数字。
+    // 顺序铁律：槽确认 → 属性重算 → CLEAN_SHOW，避免重发主角上下文冲掉头部装备贴图。
     replay_hero_context(state, world_state, peer, actor_id, writer)?;
+    send_clean_show(state, peer, actor_id, i64::from(actor_id), writer)?;
     Ok(())
 }
 
@@ -520,9 +531,9 @@ pub(crate) fn unequip_to_bag(
         &[empty],
         writer,
     )?;
-    send_clean_show(state, peer, actor_id, i64::from(actor_id), writer)?;
-    // 同 wear_from_bag：脱下装备也要重算面板，否则数值停在旧值。
+    // 同 wear_from_bag：先重算面板，再发 CLEAN_SHOW 刷新外观。
     replay_hero_context(state, world_state, peer, actor_id, writer)?;
+    send_clean_show(state, peer, actor_id, i64::from(actor_id), writer)?;
     Ok(())
 }
 

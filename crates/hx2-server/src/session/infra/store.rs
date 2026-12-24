@@ -32,6 +32,37 @@ pub(crate) fn load_goods_book(
     hx2_world::GoodsBook::from_records(actor_id, &rows, goods)
 }
 
+/// 单次加锁加载面板计算所需的全部存档快照。
+pub(crate) struct PanelInputs {
+    pub(crate) record: hx2_proto::contracts_db::SActorUpdate_Set,
+    pub(crate) book: hx2_world::GoodsBook,
+    pub(crate) learned_skills: Vec<hx2_db::skill::ActorSkillRecord>,
+    pub(crate) shenmo: hx2_db::shenmo::ShenmoRecord,
+}
+
+/// 一次 DB 锁内取齐角色行、物品账本原始行、已学技能表与神魔记录。
+pub(crate) fn load_panel_inputs(
+    database: &Mutex<Database>,
+    goods: &GoodsTable,
+    actor_id: i32,
+) -> Option<PanelInputs> {
+    let (record, rows, learned_skills, shenmo) = {
+        let db = database.lock().ok()?;
+        let record = hx2_db::actor::load(&db, actor_id).ok().flatten()?;
+        let rows = hx2_db::goods::load_all(&db, actor_id).unwrap_or_default();
+        let learned_skills = hx2_db::skill::load_all(&db, actor_id).unwrap_or_default();
+        let shenmo = hx2_db::shenmo::load(&db, actor_id).unwrap_or_default();
+        (record, rows, learned_skills, shenmo)
+    };
+    let book = hx2_world::GoodsBook::from_records(actor_id, &rows, goods);
+    Some(PanelInputs {
+        record,
+        book,
+        learned_skills,
+        shenmo,
+    })
+}
+
 /// 把账本整体写回存档（先删后插，单事务）。
 pub(crate) fn persist_goods_book(database: &Mutex<Database>, actor_id: i32, book: &hx2_world::GoodsBook) {
     let records = book.to_records();

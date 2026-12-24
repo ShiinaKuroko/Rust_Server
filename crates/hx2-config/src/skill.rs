@@ -13,8 +13,12 @@ pub const PER_BASE: i32 = 1000;
 /// 一个技能的某一个等级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkillLevel {
-    /// 学习这一级需要的角色等级。
+    /// 学习这一级需要的角色等级（`Base_StudyNeedLevel`）。
     pub need_level: u32,
+    /// 学习这一级消耗的金钱（铜币，`Base_StudyNeedMoney`）。
+    pub study_need_money: u32,
+    /// 学习这一级消耗的经验（`Base_StudyNeedExp`）。
+    pub study_need_exp: u32,
     pub min_damage: i32,
     pub max_damage: i32,
     /// 百分数：100 = 1 倍。
@@ -34,6 +38,8 @@ pub struct SkillLevel {
     pub max_targets: i32,
     /// `Base_TimeAttack`：出手动作时长（毫秒）。
     pub time_attack: i32,
+    /// `Base_TimeHit`：命中判定延迟（毫秒）。0 表示立即结算。
+    pub time_hit: i32,
     /// `Base_TimePrep`：聚气时长（毫秒）。0 表示瞬发。
     pub time_prep: i32,
     /// `Base_StatusID`：命中后挂的状态 ID（指向 `StatusClient.res` 组里的 `ID` 字段）。
@@ -48,6 +54,32 @@ pub struct SkillLevel {
     pub max_cure: i32,
     /// `Base_CureMentalPro`：治疗量的精神系数（千分比，200 = 精神 x 0.2）。
     pub cure_mental_pro: i32,
+    /// `Base_HaveStatus`：0 无、1 给敌人挂状态、2 给自己挂状态。
+    pub have_status: i32,
+    /// `Base_IgnoreDefend`：忽略目标防御百分比（0..=100）。
+    pub ignore_defend: i32,
+    /// `Base_NotJudgeHedge`：必定命中不判闪避。
+    pub not_judge_hedge: bool,
+    /// `Ex_SpCoeffient`：特殊条件下的伤害系数（如决灭斩对低血目标）。
+    pub sp_coeffient: i32,
+    /// `Base_Width`：范围技能宽度（格）。
+    pub width: i32,
+    /// `Base_AttackNum`：持续多段攻击次数（默认 1）。
+    pub attack_num: i32,
+    /// `Base_TimeSpace`：多段攻击间隔（毫秒）。
+    pub time_space: i32,
+    /// `Base_TimeCtrl`：持续施法总时长（毫秒）。
+    pub time_ctrl: i32,
+    /// `Base_TimeTile`：飞行技能每格飞行耗时（毫秒）。
+    pub time_tile: i32,
+    /// `Ex_SpDistance`：特殊位移距离（如法师化影移形 12 格）。
+    pub sp_distance: i32,
+    /// `Ex_ChangeShapStatusID`：变身技能对应另一性别的状态组 ID（如幻师转换女号 77）。
+    pub change_shape_status_id: i32,
+    /// `Ex_FillHP`：复活等技能回复的生命值。
+    pub fill_hp: i32,
+    /// `Ex_FillMp`：复活等技能回复的法力值。
+    pub fill_mp: i32,
 }
 
 impl SkillLevel {
@@ -126,6 +158,12 @@ pub struct Skill {
     pub id: i32,
     pub name: String,
     pub max_level: u32,
+    /// `AttackType`：0 敌对单体、5 选择地面、6 自身/周围等。
+    pub attack_type: i32,
+    /// `NeedServerAnswer == 1`：施法后客户端等待 `0x1017` 确认才播放攻击与开 CD。
+    pub need_server_answer: bool,
+    /// `BeFly == 1`：飞行弹道技能（命中延迟叠加 `距离 * Base_TimeTile`）。
+    pub be_fly: bool,
     pub levels: Vec<SkillLevel>,
 }
 
@@ -163,6 +201,9 @@ impl SkillTable {
                     .prop_i32("MaxLevel")
                     .and_then(|value| u32::try_from(value).ok())
                     .unwrap_or(levels.len() as u32),
+                attack_type: child.prop_i32("AttackType").unwrap_or(0),
+                need_server_answer: child.prop_i32("NeedServerAnswer").unwrap_or(0) == 1,
+                be_fly: child.prop_i32("BeFly").unwrap_or(0) == 1,
                 levels,
             });
         }
@@ -232,6 +273,14 @@ fn parse_level(object: &ResObject) -> Option<SkillLevel> {
             .prop_i32("Base_StudyNeedLevel")
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or(1),
+        study_need_money: object
+            .prop_i32("Base_StudyNeedMoney")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0),
+        study_need_exp: object
+            .prop_i32("Base_StudyNeedExp")
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0),
         min_damage,
         max_damage,
         // 缺省 100 是原版行为：没写系数的技能就是 1 倍。
@@ -244,6 +293,7 @@ fn parse_level(object: &ResObject) -> Option<SkillLevel> {
         gun_shot: object.prop_i32("Base_GunShot").unwrap_or(1),
         max_targets: object.prop_i32("Base_MaxTargerNum").unwrap_or(1).max(1),
         time_attack: object.prop_i32("Base_TimeAttack").unwrap_or(0),
+        time_hit: object.prop_i32("Base_TimeHit").unwrap_or(0),
         time_prep: object.prop_i32("Base_TimePrep").unwrap_or(0),
         status_id: object.prop_i32("Base_StatusID").unwrap_or(-1),
         status_level: object.prop_i32("Base_StatusLV").unwrap_or(0),
@@ -251,6 +301,19 @@ fn parse_level(object: &ResObject) -> Option<SkillLevel> {
         min_cure: object.prop_i32("Base_MinCure").unwrap_or(0),
         max_cure: object.prop_i32("Base_MaxCure").unwrap_or(0),
         cure_mental_pro: object.prop_i32("Base_CureMentalPro").unwrap_or(0),
+        have_status: object.prop_i32("Base_HaveStatus").unwrap_or(0),
+        ignore_defend: object.prop_i32("Base_IgnoreDefend").unwrap_or(0).clamp(0, 100),
+        not_judge_hedge: object.prop_i32("Base_NotJudgeHedge").unwrap_or(0) == 1,
+        sp_coeffient: object.prop_i32("Ex_SpCoeffient").unwrap_or(0),
+        width: object.prop_i32("Base_Width").unwrap_or(0),
+        attack_num: object.prop_i32("Base_AttackNum").unwrap_or(1).max(1),
+        time_space: object.prop_i32("Base_TimeSpace").unwrap_or(0),
+        time_ctrl: object.prop_i32("Base_TimeCtrl").unwrap_or(0),
+        time_tile: object.prop_i32("Base_TimeTile").unwrap_or(0),
+        sp_distance: object.prop_i32("Ex_SpDistance").unwrap_or(0),
+        change_shape_status_id: object.prop_i32("Ex_ChangeShapStatusID").unwrap_or(0),
+        fill_hp: object.prop_i32("Ex_FillHP").unwrap_or(0),
+        fill_mp: object.prop_i32("Ex_FillMp").unwrap_or(0),
     })
 }
 
@@ -273,6 +336,7 @@ Object 寒光斩 = 1
 		Base_ConsumeMp = 3
 		Base_GunShot = 1
 		Base_TimeAttack = 720
+		Base_TimeHit = 420
 	}
 	Object 寒光斩2级 = 1002
 	{
@@ -337,6 +401,7 @@ Object Global_Config = 1000000
         assert_eq!(cold.consume_mp, 3);
         assert_eq!(cold.gun_shot, 1);
         assert_eq!(cold.time_attack, 720);
+        assert_eq!(cold.time_hit, 420);
         assert_eq!(cold.max_targets, 1);
         assert!(cold.has_damage());
     }
@@ -495,6 +560,80 @@ Object 聊天 = 12
         let empty = SkillTable::default();
         assert!(empty.is_empty());
         assert!(empty.best_level(1, 120, 5000).is_none());
+    }
+
+    #[test]
+    fn 解析技能扩展属性() {
+        let script = r#"
+Object 疾风斩 = 7
+{
+	MaxLevel = 1
+	NeedServerAnswer = 1
+	Object 疾风斩1级 = 7001
+	{
+		Base_StudyNeedLevel = 1
+		Base_DamType = 1
+		Base_MinDam = 100
+		Base_MaxDam = 120
+		Base_HaveStatus = 1
+		Base_StatusID = 7
+		Base_StatusLV = 1
+		Base_IgnoreDefend = 50
+		Base_NotJudgeHedge = 1
+		Ex_SpCoeffient = 210
+		Base_Width = 7
+		Base_AttackNum = 3
+		Base_TimeSpace = 1000
+		Base_TimeCtrl = 3000
+		Base_TimeTile = 60
+		Ex_SpDistance = 12
+		Ex_ChangeShapStatusID = 77
+		Ex_FillHP = 3000
+		Ex_FillMp = 1800
+	}
+}
+Object 分身斩 = 92
+{
+	MaxLevel = 1
+	AttackType = 5
+	BeFly = 1
+	Object 分身斩1级 = 92001
+	{
+		Base_StudyNeedLevel = 99
+		Base_DamType = 1
+		Base_MinDam = 518
+		Base_MaxDam = 701
+		Base_AttackNum = 3
+		Base_TimeSpace = 1000
+		Base_TimeCtrl = 3000
+	}
+}
+"#;
+        let table = SkillTable::from_script(&parse(script).expect("扩展样例应能解析"));
+        let dash = table.skill(7).expect("疾风斩");
+        assert!(dash.need_server_answer);
+        assert!(!dash.be_fly);
+        assert_eq!(dash.attack_type, 0);
+        let lv = &dash.levels[0];
+        assert_eq!(lv.have_status, 1);
+        assert_eq!(lv.ignore_defend, 50);
+        assert!(lv.not_judge_hedge);
+        assert_eq!(lv.sp_coeffient, 210);
+        assert_eq!(lv.width, 7);
+        assert_eq!(lv.attack_num, 3);
+        assert_eq!(lv.time_space, 1000);
+        assert_eq!(lv.time_ctrl, 3000);
+        assert_eq!(lv.time_tile, 60);
+        assert_eq!(lv.sp_distance, 12);
+        assert_eq!(lv.change_shape_status_id, 77);
+        assert_eq!(lv.fill_hp, 3000);
+        assert_eq!(lv.fill_mp, 1800);
+
+        let clone = table.skill(92).expect("分身斩");
+        assert_eq!(clone.attack_type, 5);
+        assert!(clone.be_fly);
+        assert!(!clone.need_server_answer);
+        assert_eq!(clone.levels[0].attack_num, 3);
     }
 }
 

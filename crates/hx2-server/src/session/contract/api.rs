@@ -8,7 +8,7 @@ use crate::session::domain::item::depot::{
 };
 use crate::session::contract::interact::{
     build_gm_panel_html, parse_client_reply, parse_meet_uids, run_gm_command, send_interact_html,
-    INTERACT_SUBTYPE_HTML, NPC_TALK_RANGE,
+    send_skill_learn_window, INTERACT_SUBTYPE_HTML, INTERACT_SUBTYPE_SKILL_LEARN, NPC_TALK_RANGE,
 };
 use crate::session::session_state::{OpenInteraction, OpenShop};
 use crate::session::world_state::WorldState;
@@ -154,6 +154,27 @@ pub(crate) fn npc_meet(
         )?;
         return Ok((Some(OpenInteraction::Depot), None));
     }
+
+    // 技能导师 NPC（北郡一等地图 tpl=10153）：下发原生技能学习面板 (5,9,5)。
+    if template_id == crate::session::domain::npc::SKILL_MASTER_TEMPLATE_ID
+        || npc_name == crate::session::domain::npc::SKILL_MASTER_NAME
+    {
+        let job = state
+            .database
+            .lock()
+            .ok()
+            .and_then(|database| hx2_db::actor::load(&database, actor_id).ok().flatten())
+            .map(|record| record.lCampID as u32)
+            .unwrap_or(1);
+        let skills = crate::session::domain::skill::job_teachable_skills(state, actor_id, job);
+        println!(
+            "[{peer}]   点 NPC uid={uid_low:08X} 距离 {dx}x{dy} → 技能导师「{npc_name}」（模板 {template_id}，职业={job}，可教 {} 个技能），打开原生学习面板",
+            skills.len()
+        );
+        send_skill_learn_window(peer, &npc_name, template_id, 0, &skills, writer)?;
+        return Ok((None, None));
+    }
+
     println!("[{peer}]   点 NPC uid={uid_low:08X} 距离 {dx}x{dy}，打开 GM 面板");
     let html = build_gm_panel_html(state, "");
     send_interact_html(peer, &npc_name, &html, writer)?;
@@ -176,9 +197,35 @@ pub(crate) fn interact_reply(
         println!("[{peer}]   交互窗口上行太短（{} 字节），丢弃", body.len());
         return Ok(());
     };
+    if reply.subtype == INTERACT_SUBTYPE_SKILL_LEARN {
+        let Some(request) = crate::session::domain::skill::parse_skill_study_request(reply.payload)
+        else {
+            let text = payload_to_command(reply.payload);
+            println!(
+                "[{peer}]   收到未识别的 (5,9,5) 上行 payload={}B text={text:?}",
+                reply.payload.len()
+            );
+            return Ok(());
+        };
+        let thing_uid = thing_id.map(|thing| thing.0).unwrap_or(i64::from(actor_id));
+        if let Some(outcome) = crate::session::domain::skill::learn_skill(
+            state,
+            world_state,
+            peer,
+            actor_id,
+            thing_uid,
+            request,
+            writer,
+        )? {
+            let skills = crate::session::domain::skill::job_teachable_skills(state, actor_id, outcome.job);
+            send_skill_learn_window(peer, "技能导师", outcome.task_id, 0, &skills, writer)?;
+        }
+        return Ok(());
+    }
     if reply.subtype != INTERACT_SUBTYPE_HTML {
+        let text = payload_to_command(reply.payload);
         println!(
-            "[{peer}]   交互窗口上行子类型 {} 暂不处理（payload {} 字节）",
+            "[{peer}]   交互窗口上行子类型 {} 暂不处理（payload {} 字节 text={text:?}）",
             reply.subtype,
             reply.payload.len()
         );
@@ -193,6 +240,95 @@ pub(crate) fn interact_reply(
         // 客户端 `<a closewindow="1">` 自己关窗，这里什么都不用发。
         println!("[{peer}]   交互窗口：客户端自己关闭");
         return Ok(());
+    }
+
+    // 任务系统页面：`task:` 前缀（列表 / 详情 / 接取 / 交付 / 放弃）。
+    if let Some(action) = command.strip_prefix("task:") {
+        let action = action.trim();
+        let mut parts = action.split_whitespace();
+        let op = parts.next().unwrap_or("log");
+        let id = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let now_ms = crate::session::domain::actor::runtime::now_ms();
+        return match op {
+            "close" => Ok(()),
+            "log" => crate::session::domain::task::ui::send_task_log_html(
+                state, peer, actor_id, writer,
+            ),
+            "view" => crate::session::domain::task::ui::send_task_detail_html(
+                state, peer, actor_id, id, writer,
+            ),
+            "accept" => {
+                let _ = crate::session::domain::task::accept_task(state, actor_id, id, writer)?;
+                crate::session::domain::task::ui::send_task_detail_html(
+                    state, peer, actor_id, id, writer,
+                )
+            }
+            "turnin" => {
+                let _ = crate::session::domain::task::turn_in_task(
+                    state, world_state, peer, actor_id, id, now_ms, writer,
+                )?;
+                crate::session::domain::task::ui::send_task_log_html(
+                    state, peer, actor_id, writer,
+                )
+            }
+            "abandon" => {
+                crate::session::domain::task::abandon_task(state, actor_id, id, writer)?;
+                crate::session::domain::task::ui::send_task_log_html(
+                    state, peer, actor_id, writer,
+                )
+            }
+            _ => crate::session::domain::task::ui::send_task_log_html(
+                state, peer, actor_id, writer,
+            ),
+        };
+    }
+
+    // 神魔修验快捷控制台：`shenmo:` 前缀。
+    if let Some(action) = command.strip_prefix("shenmo:") {
+        let mut parts = action.trim().split_whitespace();
+        let op = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("");
+        let msg = match op {
+            "join" => {
+                let side = if arg.eq_ignore_ascii_case("god") || arg == "2" { 2 } else { 1 };
+                crate::session::domain::shenmo::join_shenmo(
+                    state, world_state, peer, actor_id, side, writer,
+                )?
+            }
+            "exp" => {
+                let amt = arg.parse::<u32>().unwrap_or(5000);
+                let _ = crate::session::domain::shenmo::add_train_exp(
+                    state, world_state, peer, actor_id, amt, writer,
+                )?;
+                format!("尝试增加修验经验 +{amt}")
+            }
+            "level" => {
+                let lv = arg.parse::<u8>().unwrap_or(20);
+                crate::session::domain::shenmo::set_train_level(
+                    state, world_state, peer, actor_id, lv, writer,
+                )?
+            }
+            "switch" => crate::session::domain::shenmo::switch_side(
+                state, world_state, peer, actor_id, writer,
+            )?,
+            "reset" => crate::session::domain::shenmo::reset_skill_v2(
+                state, peer, actor_id, writer,
+            )?,
+            "transform" => {
+                crate::session::domain::shenmo::cast_shenmo_transform(
+                    state,
+                    world_state,
+                    peer,
+                    actor_id,
+                    crate::session::domain::actor::runtime::now_ms(),
+                    writer,
+                )?;
+                "已切换神魔变身状态".to_string()
+            }
+            _ => "未知神魔指令".to_string(),
+        };
+        let html = build_gm_panel_html(state, &msg);
+        return send_interact_html(peer, "GM 控制台", &html, writer);
     }
 
     // 坐骑面板自己的页面切换：`mount:` 前缀。
@@ -252,6 +388,13 @@ pub(crate) fn interact_reply(
                 let html = crate::session::domain::mount::build_seal_confirm_html(state, actor_id);
                 send_interact_html(peer, "封印骑灵", &html, writer)
             }
+            "guihuagao" => crate::session::domain::mount::confirm_use_guihuagao(
+                state,
+                world_state,
+                peer,
+                actor_id,
+                writer,
+            ),
             "sealconfirm" => {
                 // 封印顺序：**先封印，成功了再下马**（用户 2026-12-13 定）。
                 //

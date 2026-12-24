@@ -337,15 +337,215 @@ impl DebugHandler {
         ))
     }
 
-    /// `exp <角色> <累计经验>`：覆盖经验下发值（只改显示，不触发升级）。
+    /// `exp <角色> <经验值|+增量>`：修改角色经验并写库（支持 `+100000` 增量或直接设值）。
     pub(crate) fn exp(&self, request: &Request) -> Reply {
-        let (actor_id, value) = match self.actor_and_nonneg(request, "用法：exp <角色> <累计经验>") {
-            Ok(pair) => pair,
-            Err(reply) => return reply,
+        let (Some(actor_text), Some(value_text)) = (request.arg(0), request.arg(1)) else {
+            return Reply::error("bad_args", "用法：exp <角色> <经验值|+增量>");
         };
-        self.edit_override(actor_id, &format!("经验={value}"), move |entry| {
-            entry.experience = Some(value);
-        })
+        let actor_id = match self.resolve_actor(actor_text) {
+            Ok(actor_id) => actor_id,
+            Err(message) => return Reply::error("no_actor", message),
+        };
+        let (is_delta, amount) = if let Some(rest) = value_text.strip_prefix('+') {
+            match rest.parse::<u32>() {
+                Ok(v) => (true, v),
+                Err(_) => return Reply::error("bad_args", format!("经验增量不是非负整数：{value_text}")),
+            }
+        } else {
+            match value_text.parse::<u32>() {
+                Ok(v) => (false, v),
+                Err(_) => return Reply::error("bad_args", format!("经验值不是非负整数：{value_text}")),
+            }
+        };
+
+        let mut database = match self.lock_database() {
+            Ok(database) => database,
+            Err(message) => return Reply::error("db", message),
+        };
+        let loaded = match hx2_db::actor::load(&database, actor_id) {
+            Ok(loaded) => loaded,
+            Err(error) => return Reply::error("db", error.to_string()),
+        };
+        let Some(mut record) = loaded else {
+            return Reply::error("no_actor", format!("actor {actor_id} 在库里没有"));
+        };
+        let current = record.lExploitAll.max(0) as u32;
+        let next = if is_delta {
+            current.saturating_add(amount)
+        } else {
+            amount
+        }
+        .min(i32::MAX as u32);
+        record.lExploitAll = next as i32;
+        if let Err(error) = hx2_db::actor::save(&mut database, &record) {
+            return Reply::error("db", format!("写库失败: {error}"));
+        }
+        drop(database);
+
+        match self.state.debug_overrides.lock() {
+            Ok(mut table) => table.edit(actor_id, |entry| entry.experience = None),
+            Err(_) => return Reply::error("db", "调试覆盖表锁被毒化"),
+        }
+
+        let notice = if is_delta {
+            format!("获得经验：{amount}（当前 {next}）")
+        } else {
+            format!("经验已设为：{next}")
+        };
+        let sent = match self.state.commands.lock() {
+            Ok(commands) => {
+                let refreshed = commands.send(ClientCommand::RefreshHero { actor_id });
+                let _ = commands.send(ClientCommand::Notice {
+                    actor_id,
+                    text: notice,
+                    message_type: NOTICE_TYPE_FLOAT,
+                });
+                refreshed
+            }
+            Err(_) => return Reply::error("db", "命令通道锁被毒化"),
+        };
+        if sent.is_err() {
+            return Reply::error("no_actor", "世界循环已退出，没法刷新主角");
+        }
+        Reply::ok_line(format!("经验={next} -> actor {actor_id}（已写库并刷新）"))
+    }
+
+    /// `unlockskill <角色> <技能ID|all>`：解锁 100 级终极技能学习权限（模拟使用卷轴）。
+    pub(crate) fn unlockskill(&self, request: &Request) -> Reply {
+        let (Some(actor_text), Some(target_text)) = (request.arg(0), request.arg(1)) else {
+            return Reply::error("bad_args", "用法：unlockskill <角色> <技能ID|all>");
+        };
+        let actor_id = match self.resolve_actor(actor_text) {
+            Ok(actor_id) => actor_id,
+            Err(message) => return Reply::error("no_actor", message),
+        };
+        let database = match self.lock_database() {
+            Ok(database) => database,
+            Err(message) => return Reply::error("db", message),
+        };
+        let loaded = match hx2_db::actor::load(&database, actor_id) {
+            Ok(loaded) => loaded,
+            Err(error) => return Reply::error("db", error.to_string()),
+        };
+        let Some(record) = loaded else {
+            return Reply::error("no_actor", format!("actor {actor_id} 在库里没有"));
+        };
+        let job = (record.lCampID as u32).max(1);
+        let to_unlock: Vec<u16> = if target_text.eq_ignore_ascii_case("all") {
+            self.state
+                .config
+                .skill
+                .job_skill_ids(job)
+                .iter()
+                .copied()
+                .filter(|&id| crate::session::domain::skill::is_ultimate_skill(id))
+                .map(|id| id as u16)
+                .collect()
+        } else {
+            match target_text.parse::<i32>() {
+                Ok(id) if crate::session::domain::skill::is_ultimate_skill(id) => vec![id as u16],
+                _ => {
+                    return Reply::error(
+                        "bad_args",
+                        format!("终极技能 ID 必须是 91..=98 或 all，收到 {target_text}"),
+                    )
+                }
+            }
+        };
+        for &skill_id in &to_unlock {
+            if let Err(error) = hx2_db::skill::unlock(&database, actor_id, skill_id) {
+                return Reply::error("db", format!("写解锁表失败: {error}"));
+            }
+        }
+        drop(database);
+        let names = to_unlock
+            .iter()
+            .map(|&id| {
+                self.state
+                    .config
+                    .skill
+                    .skill(i32::from(id))
+                    .map(|skill| format!("{}({id})", skill.name))
+                    .unwrap_or_else(|| id.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        if let Ok(commands) = self.state.commands.lock() {
+            let _ = commands.send(ClientCommand::Notice {
+                actor_id,
+                text: format!("已解锁终极技能：{names}"),
+                message_type: NOTICE_TYPE_FLOAT,
+            });
+        }
+        Reply::ok_line(format!("unlocked {names} -> actor {actor_id}"))
+    }
+
+    /// `learnall <角色>`：解锁并学满当前职业全部技能，并立即推送 520B `0x1007` 点亮技能栏。
+    pub(crate) fn learnall(&self, request: &Request) -> Reply {
+        let Some(actor_text) = request.arg(0) else {
+            return Reply::error("bad_args", "用法：learnall <角色>");
+        };
+        let actor_id = match self.resolve_actor(actor_text) {
+            Ok(actor_id) => actor_id,
+            Err(message) => return Reply::error("no_actor", message),
+        };
+        let (job, count) = {
+            let database = match self.lock_database() {
+                Ok(database) => database,
+                Err(message) => return Reply::error("db", message),
+            };
+            let loaded = match hx2_db::actor::load(&database, actor_id) {
+                Ok(loaded) => loaded,
+                Err(error) => return Reply::error("db", error.to_string()),
+            };
+            let Some(record) = loaded else {
+                return Reply::error("no_actor", format!("actor {actor_id} 在库里没有"));
+            };
+            let job = (record.lCampID as u32).max(1);
+            let skill_ids: Vec<i32> = self.state.config.skill.job_skill_ids(job).to_vec();
+            let mut learned = 0usize;
+            for skill_id in skill_ids {
+                if crate::session::domain::skill::is_ultimate_skill(skill_id) {
+                    if let Err(error) = hx2_db::skill::unlock(&database, actor_id, skill_id as u16)
+                    {
+                        return Reply::error("db", format!("写解锁表失败: {error}"));
+                    }
+                }
+                let max_level = self
+                    .state
+                    .config
+                    .skill
+                    .skill(skill_id)
+                    .map(|skill| skill.levels.len().max(1) as u16)
+                    .unwrap_or(1);
+                if let Err(error) =
+                    hx2_db::skill::upsert(&database, actor_id, skill_id as u16, max_level, 0)
+                {
+                    return Reply::error("db", format!("写已学技能失败: {error}"));
+                }
+                learned += 1;
+            }
+            (job, learned)
+        };
+        if let Some(writer) = self.state.registry.sender_of(i64::from(actor_id)) {
+            if let Err(error) = crate::session::domain::skill::send_skill_table(
+                &self.state,
+                PEER_LABEL,
+                actor_id,
+                i64::from(actor_id),
+                &writer,
+            ) {
+                println!("[{PEER_LABEL}] 推送 0x1007 技能表失败: {error}");
+            }
+        }
+        if let Ok(commands) = self.state.commands.lock() {
+            let _ = commands.send(ClientCommand::Notice {
+                actor_id,
+                text: format!("已习得本职业全部 {count} 个技能（满级）"),
+                message_type: NOTICE_TYPE_FLOAT,
+            });
+        }
+        Reply::ok_line(format!("已为 actor {actor_id}（职业 {job}）学满全部 {count} 个技能"))
     }
 
     /// `reset <角色>`：清空该角色的全部调试覆盖，回到真实值。

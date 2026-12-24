@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use hx2_world::World;
 
 use crate::session::domain::actor::runtime::ActorRuntime;
+use crate::session::domain::chat::ChatState;
 use crate::session::domain::item::ItemState;
 use crate::session::domain::mount::MountState;
 use crate::session::domain::status::StatusState;
@@ -51,6 +52,8 @@ pub struct WorldState {
     pub items: ItemState,
     /// 世界域自持的运行时开关（移动模式、gap 面板）。
     pub runtime: WorldRuntime,
+    /// 聊天域运行时状态（发言冷却与重复刷屏检测）。
+    pub chat: ChatState,
 }
 
 impl Default for WorldState {
@@ -71,6 +74,7 @@ impl WorldState {
             mount: MountState::new(),
             items: ItemState::new(),
             runtime: WorldRuntime::new(),
+            chat: ChatState::new(),
         }
     }
 }

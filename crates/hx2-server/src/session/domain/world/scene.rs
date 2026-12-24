@@ -109,6 +109,17 @@ fn translate_packet(
     writer: &Sender<Vec<u8>>,
     commands: &Sender<ClientCommand>,
 ) {
+    // 频道聊天 root = 3 没有 main/uid/action 头，先单独分流。
+    if packet.len() >= 2
+        && u16::from_le_bytes([packet[0], packet[1]]) == hx2_proto::chat::CMD_ROOT_CHAT
+    {
+        let _ = commands.send(ClientCommand::Chat {
+            connection_id,
+            body: packet[2..].to_vec(),
+        });
+        return;
+    }
+
     let Some((root, main_action, body)) = split_head(packet) else {
         println!("[{peer}] 场景服 ← 短包 {} 字节，丢弃", packet.len());
         return;
@@ -211,11 +222,26 @@ fn translate_packet(
                     packet: packet.to_vec(),
                 });
             }
-            hx2_proto::wire::ACTION_SKILL_CAST => {
+            hx2_proto::wire::ACTION_SKILL_CAST
+            | hx2_proto::skill::ACTION_SKILL_PREPARE
+            | hx2_proto::skill::ACTION_ATTACK_PREPARE
+            | hx2_proto::skill::ACTION_ATTACK_IMMEDIATE => {
                 let _ = commands.send(ClientCommand::SkillCast {
                     connection_id,
                     packet: packet.to_vec(),
                 });
+            }
+            hx2_proto::skill::ACTION_SELECT_TARGET | 0x1033 => {
+                // 0x1055 目标选择/取消、0x1033 攻击前停步同步：静默忽略以保持战斗日志清晰。
+            }
+            hx2_proto::skill::ACTION_SKILL_V2 => {
+                if payload.len() >= 2 {
+                    let skill_v2_id = u16::from_le_bytes([payload[0], payload[1]]);
+                    let _ = commands.send(ClientCommand::SkillV2Study {
+                        connection_id,
+                        skill_v2_id,
+                    });
+                }
             }
             hx2_proto::wire::ACTION_MOVE_MODE => {
                 let _ = commands.send(ClientCommand::MoveMode { connection_id });
@@ -409,6 +435,44 @@ pub(crate) fn public_packet_uid(packet: &[u8]) -> Option<i64> {  // 从公有上
     Some(((high as i64) << 32) | low as i64)
 }
 
+/// 骑乘态 CMonster（move_mode == 3）在收到 (5,2) 公共上下文后，
+/// 客户端仅调用 SetMoveStyle(2) 而不会自动触发 SetState(0)，
+/// 导致实体停留在普通站立态（state = 0）而不渲染坐骑部件（slot 30/31 仅在 state = 17/18 启用）。
+/// 补发一条 0x1004 站立包即可触发 CMonsterView::SetState(0) -> 自动切到 state = 17（骑乘站立）。
+pub(crate) fn maybe_send_mounted_monster_stand(
+    world_state: &WorldState,
+    map_id: Option<i32>,
+    uid: i64,
+    writer: &Sender<Vec<u8>>,
+) -> io::Result<()> {
+    let Some(map_id) = map_id.or_else(|| world_state.world.map_of(ThingId(uid))) else {
+        return Ok(());
+    };
+    let Some(thing) = world_state
+        .world
+        .map(map_id)
+        .and_then(|map| map.thing(ThingId(uid)))
+    else {
+        return Ok(());
+    };
+    if !thing
+        .monster
+        .as_ref()
+        .is_some_and(|monster| monster.move_mode == 3)
+    {
+        return Ok(());
+    }
+    let mut body = [0u8; 4];
+    body[0..2].copy_from_slice(&thing.tile.x.to_le_bytes());
+    body[2..4].copy_from_slice(&thing.tile.y.to_le_bytes());
+    let mut packet = vec![0u8; hx2_proto::wire::THING_ACTION_HEAD_LEN + body.len()];
+    if let Ok(len) = hx2_proto::wire::encode_thing_action(uid, 0x1004, &body, &mut packet) {
+        packet.truncate(len);
+        send_via(writer, &packet)?;
+    }
+    Ok(())
+}
+
 /// 按当前九宫格刷新「我屏幕上该有什么」。
 ///
 /// 顺序是先销毁再创建：客户端收到 0x1002 就把 uid 摘掉，之后同 uid 的公有
@@ -423,6 +487,7 @@ pub(crate) fn sync_view(
     let snapshot = world_state.world.visible_snapshot(my_thing);
     let now: std::collections::HashSet<i64> =
         snapshot.iter().map(|(uid, _packet)| *uid).collect();
+    let map_id = world_state.world.map_of(my_thing);
 
     let mut destroyed = 0;
     for uid in published.iter().filter(|uid| !now.contains(uid)) {
@@ -441,6 +506,7 @@ pub(crate) fn sync_view(
             continue;
         }
         send_via(writer, packet)?;
+        maybe_send_mounted_monster_stand(world_state, map_id, *uid, writer)?;
         created += 1;
     }
 
@@ -556,4 +622,51 @@ pub(crate) fn send_change_map(
         "[{peer}] 场景服 → (5,4) change-map map={map_id} 坐标=({loc_x},{loc_y})，等客户端读图后发 0x1047"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{POINTS, Thing};
+    use std::sync::mpsc;
+
+    #[test]
+    fn mounted_monster_sends_0x1004_stand_packet_with_full_uid_and_tile() {
+        let mut world_state = WorldState::new();
+        world_state.world.create_map(1, 200, 200).unwrap();
+        let uid = 0x0000_0001_0203_0007i64;
+        let tile = POINTS { x: 42, y: 88 };
+        let mut npc = Thing::monster(ThingId(uid), 10051, 1, tile, b"test", 100, 100, 0, 0);
+        npc.mark_as_npc();
+        npc.monster.as_mut().unwrap().move_mode = 3;
+        world_state.world.enter(npc).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        maybe_send_mounted_monster_stand(&world_state, Some(1), uid, &tx).unwrap();
+
+        let packet = rx.try_recv().expect("骑乘 NPC 应补发 0x1004 站立包");
+        assert_eq!(packet.len(), 18);
+        assert_eq!(&packet[4..12], &uid.to_le_bytes());
+        assert_eq!(&packet[12..14], &0x1004u16.to_le_bytes());
+        assert_eq!(&packet[14..16], &42i16.to_le_bytes());
+        assert_eq!(&packet[16..18], &88i16.to_le_bytes());
+        assert!(rx.try_recv().is_err(), "只应补发 1 条站立包");
+    }
+
+    #[test]
+    fn normal_monster_does_not_send_stand_packet() {
+        let mut world_state = WorldState::new();
+        world_state.world.create_map(1, 200, 200).unwrap();
+        let uid = 0x0203_0008i64;
+        let tile = POINTS { x: 10, y: 20 };
+        let mut npc = Thing::monster(ThingId(uid), 10001, 1, tile, b"walk", 100, 100, 0, 0);
+        npc.mark_as_npc();
+        npc.monster.as_mut().unwrap().move_mode = 0;
+        world_state.world.enter(npc).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        maybe_send_mounted_monster_stand(&world_state, Some(1), uid, &tx).unwrap();
+
+        assert!(rx.try_recv().is_err(), "普通 NPC 不应补发 0x1004 站立包");
+    }
 }

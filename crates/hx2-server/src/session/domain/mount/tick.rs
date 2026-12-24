@@ -184,13 +184,30 @@ fn settle_one(
     let crossed_refuse =
         hunger_before < MOUNT_HUNGER_REFUSE_SUMMON && record.hunger >= MOUNT_HUNGER_REFUSE_SUMMON;
     let crossed_half = hunger_before < MOUNT_HUNGER_HALF && record.hunger >= MOUNT_HUNGER_HALF;
-    if crossed_refuse {
+    if record.hunger >= MOUNT_HUNGER_MAX {
+        crate::session::domain::notice::push_system_message(
+            &writer,
+            actor_id,
+            crate::session::domain::notice::NOTICE_TYPE_FLOAT,
+            &format!("坐骑已极度饥饿（{MOUNT_HUNGER_MAX}/{MOUNT_HUNGER_MAX}），强制解除骑乘"),
+        )?;
+        if let Err(error) = super::ride_down(
+            state,
+            world_state,
+            "[骑乘]",
+            hx2_world::ThingId(i64::from(actor_id)),
+            actor_id as u32,
+            &writer,
+        ) {
+            println!("[骑乘] actor={actor_id} 饥饿满强制下骑失败: {error}");
+        }
+    } else if crossed_refuse {
         crate::session::domain::notice::push_system_message(
             &writer,
             actor_id,
             crate::session::domain::notice::NOTICE_TYPE_FLOAT,
             &format!(
-                "骑灵饥饿度 {:02}/{MOUNT_HUNGER_MAX}，达到 {} 后无法召唤，需先喂食",
+                "骑灵饥饿度 {}/{MOUNT_HUNGER_MAX}，达到 {} 后无法召唤，需先喂食",
                 record.hunger, MOUNT_HUNGER_REFUSE_SUMMON
             ),
         )?;
@@ -200,7 +217,7 @@ fn settle_one(
             actor_id,
             crate::session::domain::notice::NOTICE_TYPE_FLOAT,
             &format!(
-                "骑灵饥饿度 {:02}/{MOUNT_HUNGER_MAX}，达到 {} 后无法召唤",
+                "骑灵饥饿度 {}/{MOUNT_HUNGER_MAX}，达到 {} 后无法召唤",
                 record.hunger, MOUNT_HUNGER_REFUSE_SUMMON
             ),
         )?;

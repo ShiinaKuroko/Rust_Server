@@ -140,7 +140,7 @@ impl SpawnTable {
                     .map(|value| value as i16),
                 move_mode: table
                     .numeric(index, "move_mode")
-                    .map(|value| value.clamp(0, 2) as u8),
+                    .map(|value| value.clamp(0, 3) as u8),
                 speed_level: table
                     .numeric(index, "speed_level")
                     .map(|value| value.clamp(0, 8) as u8),

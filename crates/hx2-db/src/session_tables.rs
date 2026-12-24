@@ -7,9 +7,9 @@ use rusqlite::Connection;
 
 use crate::DbResult;
 
-/// 建齐三张自建表。幂等，启动时调一次。
-pub fn ensure_tables(connection: &Connection) {
-    let _ = connection.execute_batch(
+/// 建齐三张自建表。幂等。
+pub fn ensure_tables(connection: &Connection) -> DbResult<()> {
+    connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS actor_move_mode (
              actor_id INTEGER PRIMARY KEY,
              mode     INTEGER NOT NULL DEFAULT 0
@@ -22,7 +22,7 @@ pub fn ensure_tables(connection: &Connection) {
              actor_id    INTEGER PRIMARY KEY,
              depot_level INTEGER NOT NULL DEFAULT 1
          );",
-    );
+    )
 }
 
 /// 移动模式（0 走 / 1 跑 / 2 坐）。没记录过返回 None。

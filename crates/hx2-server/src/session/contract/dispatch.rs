@@ -43,11 +43,13 @@ impl WorldLoop {
             ClientCommand::ShopTrade { connection_id, packet } => self.cmd_shop_trade(connection_id, packet),
             ClientCommand::WearFromBag { actor_id, bag_place, force } => self.cmd_wear_from_bag(actor_id, bag_place, force),
 
-            // ── world：进图、移动、技能、UI 设置 ──
+            // ── world：进图、移动、技能、聊天、UI 设置 ──
             ClientCommand::Mac { connection_id, packet } => self.cmd_mac(connection_id, packet, now_ms),
             ClientCommand::MapLoaded { connection_id } => self.cmd_map_loaded(connection_id),
             ClientCommand::Move { connection_id, packet } => self.cmd_move(connection_id, packet),
             ClientCommand::SkillCast { connection_id, packet } => self.cmd_skill_cast(connection_id, packet),
+            ClientCommand::SkillV2Study { connection_id, skill_v2_id } => self.cmd_skill_v2_study(connection_id, skill_v2_id),
+            ClientCommand::Chat { connection_id, body } => self.cmd_chat(connection_id, body, now_ms),
             ClientCommand::MoveMode { connection_id } => self.cmd_move_mode(connection_id),
             ClientCommand::PkMode { connection_id, subtype, mode } => self.cmd_pk_mode(connection_id, subtype, mode),
             ClientCommand::UiSettings { connection_id, body } => self.cmd_ui_settings(connection_id, body),

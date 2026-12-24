@@ -172,9 +172,6 @@ pub(super) fn handle_user_login(
         LOGIN_PACKET_XOR_START,
         LOGIN_PACKET_XOR_ADD,
     );
-    // ponytail: 临时诊断落盘，摸清 USERLOGIN 真实布局后删。
-    let _ = std::fs::write("temp/net-recon/login_body.bin", body);
-    let _ = std::fs::write("temp/net-recon/login_plain.bin", &plain);
 
     let user_name = crate::session::infra::read_c_string(&plain, USER_LOGIN_NAME_OFFSET, USER_LOGIN_NAME_LEN);
     if user_name.is_empty() {
